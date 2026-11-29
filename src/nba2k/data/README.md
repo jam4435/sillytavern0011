@@ -4,7 +4,7 @@
 NBA 2K16 (2015-16 赛季) 30 支球队。overall 为球队总评：数值依据 NBA 2K16 首发名单的球队实力排名（SAS/CLE/GSW 居前，PHI 垫底）结合 2K16 时代评分尺度推定，非逐队核实的游戏内原始数值。colors 为该时期球队官方主/副色。
 
 ## players.json → players.ts
-NBA 2K16（2015-16赛季揭幕阵容，即2K16首发名单）。overall：各队核心/明星球员采用NBA 2K16真实首发评分（如库里93、勒布朗94、杜兰特92、威少90、哈登91等，凭资料回忆，个别可能±1）；其余角色球员与部分新秀按2015-16赛季实际地位推定。文件中的19项attrs是兼容种子，不是完整2K16导出；运行时由 `engine/playerAdapter.ts` 确定性展开为v3的43项能力并按位置补体重、臂展。外部排名CSV留作后续校准，不作为运行时依赖。阵容、号码与身高按2015年10月赛季初数据整理。
+NBA 2K16（2015-16赛季揭幕阵容，373名球员）。球员能力（41项真实2K16游戏属性 + 保留原 `potential` + 推导 `composure`）、真实体重（`weightKg`）以及由84项真实2K16倾向映射而成的 `tendencies`，均合并自 NBA 2K16 官方/MyTEAM 归档数据（`jpallen2828/nba-2k16-myteam-viewer` 的 `cards.json`：365人匹配 `Current` 开季名单，7人匹配 `Dynamic Ratings`，1人匹配历史卡）。`overall` 沿用 NBA 2K16 揭幕战 PlayNow 尺度（避免 MyTEAM 卡片分级压低角色球员总评影响轮换），原有的19项 `attrs` 仍保留作为向后兼容回退；运行时由 `engine/playerAdapter.ts` 优先读取真实 `ratings` / `weightKg` / `tendencies`。阵容、号码与身高按2015年10月赛季初数据整理。
 
 
 ## calibration/rotationBenchmarks2015_16.ts

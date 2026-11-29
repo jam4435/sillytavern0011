@@ -1,24 +1,9 @@
-import type { PlayerData, StructuredTeamTactics } from './types';
+import type { CpuTendencies, PlayerData, StructuredTeamTactics } from './types';
+
+export type { CpuTendencies };
 
 const clamp = (value: number, min = 0, max = 100) => Math.max(min, Math.min(max, value));
 const avg = (...values: number[]) => values.reduce((sum, value) => sum + value, 0) / Math.max(1, values.length);
-
-export interface CpuTendencies {
-  usage: number;
-  /** 主导一次进攻的倾向，和终结 usage 分开。 */
-  initiation: number;
-  handling: number;
-  passing: number;
-  rim: number;
-  mid: number;
-  three: number;
-  post: number;
-  pickRollHandler: number;
-  pickRollScreener: number;
-  spotUp: number;
-  offBall: number;
-  drawFoul: number;
-}
 
 /**
  * CPU 决策倾向不是另一套能力值。
@@ -74,6 +59,9 @@ const STAR_TENDENCY_OVERRIDES: Record<string, Partial<CpuTendencies>> = {
 };
 
 export function cpuTendencies(player: PlayerData): CpuTendencies {
+  if (player.tendencies) {
+    return { ...deriveCpuTendencies(player), ...player.tendencies };
+  }
   return { ...deriveCpuTendencies(player), ...(STAR_TENDENCY_OVERRIDES[player.name] ?? {}) };
 }
 

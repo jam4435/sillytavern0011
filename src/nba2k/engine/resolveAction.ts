@@ -92,7 +92,7 @@ function shotSkill(action: ActionType, actor: PlayerData): number {
   if (action === '后撤步') return actor.attrs.movingThree;
   if (action === '急停投篮' || action === '突破急停') return (actor.attrs.movingMid + actor.attrs.movingThree) / 2;
   if (action === '背身单打') return (actor.attrs.postFade + actor.attrs.postControl) / 2;
-  return (actor.attrs.drivingLayup + actor.attrs.drivingDunk) / 2;
+  return Math.max(actor.attrs.drivingLayup, actor.attrs.drivingDunk) * .65 + Math.max(actor.attrs.movingClose, actor.attrs.standingClose) * .35;
 }
 
 export function shotProbability(input: ResolveInput, contest: number, helpWeight: number): number {

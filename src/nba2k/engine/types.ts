@@ -82,6 +82,23 @@ export interface BodyProfile {
   wingspanCm: number;
 }
 
+export interface CpuTendencies {
+  usage: number;
+  /** 主导一次进攻的倾向，和终结 usage 分开。 */
+  initiation: number;
+  handling: number;
+  passing: number;
+  rim: number;
+  mid: number;
+  three: number;
+  post: number;
+  pickRollHandler: number;
+  pickRollScreener: number;
+  spotUp: number;
+  offBall: number;
+  drawFoul: number;
+}
+
 export interface LegacyPlayerData {
   name: string;
   cn: string;
@@ -89,9 +106,15 @@ export interface LegacyPlayerData {
   pos: Position;
   secondaryPos: Position | null;
   height_cm: number;
+  /** 真实 2K16 体重（kg），缺省时由 playerAdapter 按身高位置推算。 */
+  weightKg?: number;
   number: number;
   overall: number;
   attrs: LegacyPlayerAttrs;
+  /** 真实 2K16 43项能力，存在时直接采用而不再由19项种子展开。 */
+  ratings?: PlayerRatingsV3;
+  /** 由真实 2K16 84项倾向映射的 CPU 决策倾向，存在时覆盖推导默认值。 */
+  tendencies?: Partial<CpuTendencies>;
 }
 
 export interface PlayerData {
@@ -106,6 +129,8 @@ export interface PlayerData {
   number: number;
   overall: number;
   attrs: PlayerRatingsV3;
+  /** 可选真实 2K16 决策倾向（程序化新秀与自建球员无此字段，走能力推导）。 */
+  tendencies?: Partial<CpuTendencies>;
 }
 
 export interface TeamData {

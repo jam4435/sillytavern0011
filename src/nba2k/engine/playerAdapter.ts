@@ -70,12 +70,20 @@ export function adaptLegacyPlayer(player: LegacyPlayerData): PlayerData {
   const body = BODY_DEFAULTS[player.pos];
   const heightWeightAdjust = (player.height_cm - ({ PG: 188, SG: 196, SF: 203, PF: 208, C: 213 } as const)[player.pos]) * 0.65;
   return {
-    ...player,
+    name: player.name,
+    cn: player.cn,
+    team: player.team,
+    pos: player.pos,
+    secondaryPos: player.secondaryPos,
+    height_cm: player.height_cm,
+    number: player.number,
+    overall: player.overall,
     body: {
       heightCm: player.height_cm,
-      weightKg: Math.round(body.weight + heightWeightAdjust),
+      weightKg: player.weightKg ?? Math.round(body.weight + heightWeightAdjust),
       wingspanCm: player.height_cm + body.reach,
     },
-    attrs: expandLegacyRatings(player.attrs),
+    attrs: player.ratings ? { ...player.ratings } : expandLegacyRatings(player.attrs),
+    ...(player.tendencies ? { tendencies: { ...player.tendencies } } : {}),
   };
 }

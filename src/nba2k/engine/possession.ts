@@ -311,15 +311,15 @@ function andOneChance(action: ActionType, actor: PlayerData): number {
 function passingTurnoverChance(resolution: ActionResolution, actor: PlayerData): number {
   const action = resolution.action;
   const risk =
-    action === '安全传球' ? .26 :
-    action === '跨场转移' ? .52 :
-    action === '突破分球' ? .43 :
-    action === '挡拆突破' ? .32 :
-    action === '顺下传球' || action === '外弹传球' ? .37 :
-    .32;
+    action === '安全传球' ? .21 :
+    action === '跨场转移' ? .44 :
+    action === '突破分球' ? .36 :
+    action === '挡拆突破' ? .26 :
+    action === '顺下传球' || action === '外弹传球' ? .31 :
+    .26;
   const skill = (actor.attrs.passAccuracy + actor.attrs.passIQ + actor.attrs.ballControl) / 3;
-  const matchup = (resolution.defenseScore - resolution.attackScore) * .0045;
-  return clamp(risk + (70 - skill) * .0045 + matchup, .14, .72);
+  const matchup = (resolution.defenseScore - resolution.attackScore) * .004;
+  return clamp(risk + (62 - skill) * .0038 + matchup, .10, .64);
 }
 
 function chooseBranch(resolution: ActionResolution, actor: PlayerData, rng: RandomSource): SettlementBranch {
@@ -328,8 +328,8 @@ function chooseBranch(resolution: ActionResolution, actor: PlayerData, rng: Rand
 
   const driveTurnover = branches.find(branch => branch.id === 'drive-turnover');
   if (driveTurnover) {
-    const matchup = Math.max(0, resolution.defenseScore - resolution.attackScore) * .003;
-    const chance = clamp(.17 + (70 - actor.attrs.ballControl) * .003 + matchup, .09, .30);
+    const matchup = Math.max(0, resolution.defenseScore - resolution.attackScore) * .0025;
+    const chance = clamp(.13 + (62 - actor.attrs.ballControl) * .0025 + matchup, .07, .25);
     if (rng() < chance) return driveTurnover;
   }
 

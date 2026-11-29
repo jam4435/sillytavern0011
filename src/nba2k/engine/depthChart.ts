@@ -44,9 +44,9 @@ function offenseScore(player: PlayerData): number {
   return avg(
     a.shotIQ,
     a.offensiveConsistency,
-    a.drivingLayup,
+    Math.max(a.drivingLayup, a.standingLayup),
     a.standingMid,
-    a.standingThree,
+    Math.max(a.standingThree, a.standingClose),
     a.passIQ,
   );
 }
@@ -90,10 +90,10 @@ function makeEntry(player: PlayerData, tactics?: StructuredTeamTactics): DepthCh
   const creation = clamp(t.initiation * .65 + t.passing * .20 + t.usage * .15);
   const healthCapacity = avg(player.attrs.stamina, player.attrs.durability);
   const rotationScore = clamp(
-    player.overall * .64 +
-    offense * .10 +
-    defense * .11 +
-    healthCapacity * .08 +
+    player.overall * .68 +
+    offense * .09 +
+    defense * .10 +
+    healthCapacity * .06 +
     creation * .04 +
     tacticFit(player, tactics) +
     2,
@@ -137,8 +137,8 @@ function deriveCoach(entries: DepthChartEntry[], profile?: CoachProfile | null):
   const top = ranked[0];
   const fifth = ranked[4] ?? top;
   const starGap = Math.max(0, (top?.rotationScore ?? 75) - (fifth?.rotationScore ?? 70));
-  const starCapacity = top ? avg(top.player.attrs.stamina, top.player.attrs.durability) : 75;
-  const starLoad = clamp(63 + starGap * 2.2 + (starCapacity - 75) * .32 - (benchTrust - 60) * .12, 48, 96);
+  const starCapacity = top ? avg(top.player.attrs.stamina, top.player.attrs.durability) : 80;
+  const starLoad = clamp(63 + starGap * 2.2 + (starCapacity - 80) * .32 - (benchTrust - 60) * .12, 48, 96);
 
   // NBA常规赛即便浅轮换通常也会稳定使用约9人；深板凳球队再扩到10-11人。
   let rotationDepth = 9;
@@ -153,8 +153,8 @@ function deriveCoach(entries: DepthChartEntry[], profile?: CoachProfile | null):
   );
   const smallBallAffinity = clamp(38 + mobileBigs.length * 12 + (benchTrust - 60) * .25, 20, 94);
   const playoffShortening = clamp(.12 + (starLoad - 60) * .0032 - (benchTrust - 60) * .0014, .08, .32);
-  const topDurability = topFive.length ? avg(...topFive.map(entry => entry.player.attrs.durability)) : 75;
-  const loadManagement = clamp(50 + (76 - topDurability) * 1.5 + (benchTrust - 60) * .25, 15, 85);
+  const topDurability = topFive.length ? avg(...topFive.map(entry => entry.player.attrs.durability)) : 82;
+  const loadManagement = clamp(50 + (82 - topDurability) * 1.5 + (benchTrust - 60) * .25, 15, 85);
 
   const creators = ranked.filter(entry => entry.creationScore >= 72);
   const influence = coachInfluence(profile);
@@ -251,7 +251,7 @@ export function deriveDynamicMinuteWeights(chart: DynamicDepthChart): Record<str
   const active = new Set(chart.activeRotation);
   const ranked = chart.entries.filter(entry => active.has(entry.key));
   const starterSet = new Set(chart.starters.map(entry => entry.key));
-  const rankCurve = [35, 34, 32, 30, 28, 24, 21, 17, 12, 8, 5];
+  const rankCurve = [34.5, 33.5, 31.5, 29.5, 27.5, 24.5, 21.5, 17.5, 13, 8.5, 5];
   const median = ranked.length ? ranked[Math.min(ranked.length - 1, 4)].rotationScore : 75;
   const result: Record<string, number> = {};
 
@@ -263,8 +263,8 @@ export function deriveDynamicMinuteWeights(chart: DynamicDepthChart): Record<str
     const rank = ranked.findIndex(item => item.key === entry.key);
     const base = rankCurve[rank] ?? 4;
     const quality = clamp((entry.rotationScore - median) * .42, -3.5, 4.5);
-    const starter = starterSet.has(entry.key) ? 1.5 : 0;
-    const stamina = (avg(entry.player.attrs.stamina, entry.player.attrs.durability) - 78) * .06;
+    const starter = starterSet.has(entry.key) ? .8 : 0;
+    const stamina = (avg(entry.player.attrs.stamina, entry.player.attrs.durability) - 82) * .06;
     const star = rank < 2 ? (chart.coach.starLoad - 60) * .035 : 0;
     const bench = rank >= 5 ? (chart.coach.benchTrust - 60) * .025 : 0;
     result[entry.key] = Math.max(1, base + quality + starter + stamina + star + bench);

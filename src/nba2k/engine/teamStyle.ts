@@ -117,19 +117,21 @@ export function deriveTeamStyle(roster: PlayerData[], coachProfile?: CoachProfil
   const defensiveRebound = weightedAverage(pool, player =>
     avg(player.attrs.defRebound, player.attrs.boxout, player.attrs.strength));
 
+  const topSpacing = best(pool, player => t(player).three * .72 + t(player).spotUp * .28, 5);
+  const topPassing = best(pool, player => t(player).passing, 5);
   const offenseScores: Record<OffensiveScheme, number> = {
     基础: avg(spacing, passing, handling, rim, post),
-    五外: spacing * .38 + perimeterSpacing * .18 + handling * .13 + passing * .11 + mobileBig * .20,
+    五外: topSpacing * .38 + perimeterSpacing * .18 + handling * .13 + topPassing * .11 + mobileBig * .20,
     四外一内: perimeterSpacing * .27 + handling * .12 + passing * .12 + post * .24 + rim * .25,
     挡拆: pnrHandler * .34 + pnrScreener * .24 + handling * .12 + passing * .14 + spacing * .16,
     低位: post * .42 + rim * .18 + passing * .10 + spacing * .08 + interiorAnchor * .12 + best(bigs.length ? bigs : pool, p => p.attrs.strength, 2) * .10,
-    动态进攻: passing * .28 + offBall * .26 + spacing * .20 + handling * .12 + initiation * .14,
+    动态进攻: topPassing * .28 + offBall * .26 + topSpacing * .20 + handling * .12 + initiation * .14,
   };
 
   // 避免“任何稍有投射的队都五外”：必须真的有能拉开的机动内线。
-  if (mobileBig < 67) offenseScores.五外 -= 8;
-  if (passing < 68) offenseScores.动态进攻 -= 6;
-  if (post < 72) offenseScores.低位 -= 5;
+  if (mobileBig < 65) offenseScores.五外 -= 8;
+  if (passing < 62) offenseScores.动态进攻 -= 6;
+  if (post < 70) offenseScores.低位 -= 5;
 
   const defenseScores: Record<DefensiveScheme, number> = {
     人盯人: perimeterDefense * .35 + teamDefense * .35 + defensiveMobility * .15 + help * .15,
