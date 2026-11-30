@@ -300,7 +300,12 @@ if (playerLocation && allCharacters) {
     if (!isSameLocationScope(character.所在位置, playerLocation)) continue;
     const filtered = {};
     for (const key in character) {
-      if (key !== '初始属性' && !key.startsWith('$')) filtered[key] = character[key];
+      if (key === '初始属性' || key.startsWith('$')) continue;
+      if (key === '出生年份' && worldTime && Number.isFinite(Number(character.出生年份))) {
+        filtered.年龄 = (worldTime.年 || 0) - Number(character.出生年份);
+      } else {
+        filtered[key] = character[key];
+      }
     }
     presentCharacters[charName] = filtered;
   }
