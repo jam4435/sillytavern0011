@@ -9,6 +9,8 @@ import {
   normalizeBiography,
   mergeBiographyCompression,
   runWithConcurrencyLimit,
+  runWithSummaryRequestRetry,
+  isRetryableSummaryRequestError,
 } from './summaryManager';
 
 describe('summaryManager biography compression', () => {
@@ -36,6 +38,74 @@ describe('summaryManager biography compression', () => {
       active -= 1;
     });
     expect(peak).toBe(2);
+  });
+
+  it('spaces adjacent task launches by minLaunchIntervalMs without exceeding maxConcurrency', async () => {
+    const startTimes: number[] = [];
+    let active = 0;
+    let peak = 0;
+
+    await runWithConcurrencyLimit(
+      [1, 2, 3, 4],
+      2,
+      async () => {
+        startTimes.push(Date.now());
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise(resolve => setTimeout(resolve, 45));
+        active -= 1;
+      },
+      { minLaunchIntervalMs: 25 },
+    );
+
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(startTimes).toHaveLength(4);
+    for (let i = 1; i < startTimes.length; i += 1) {
+      expect(startTimes[i] - startTimes[i - 1]).toBeGreaterThanOrEqual(20);
+    }
+  });
+
+  it('retries transient summary request failures up to maxRetries and stops on non-retryable errors', async () => {
+    let attempts = 0;
+    const okResult = await runWithSummaryRequestRetry(
+      async () => {
+        attempts += 1;
+        if (attempts < 3) {
+          throw new Error('API 返回内容为空（HTTP 200 但响应体为空）');
+        }
+        return 'ok';
+      },
+      { characterName: '段誉', maxRetries: 2, retryDelaysMs: [1, 1] },
+    );
+    expect(okResult).toBe('ok');
+    expect(attempts).toBe(3);
+
+    let exhaustedAttempts = 0;
+    await expect(
+      runWithSummaryRequestRetry(
+        async () => {
+          exhaustedAttempts += 1;
+          throw new Error('总结模型输出不是合法 JSON');
+        },
+        { characterName: '鸠摩智', maxRetries: 2, retryDelaysMs: [1, 1] },
+      ),
+    ).rejects.toThrow(/总结模型输出不是合法 JSON（已自动重试 2 次）/);
+    expect(exhaustedAttempts).toBe(3);
+
+    let authAttempts = 0;
+    const authError = Object.assign(new Error('Unauthorized'), { status: 401 });
+    await expect(
+      runWithSummaryRequestRetry(
+        async () => {
+          authAttempts += 1;
+          throw authError;
+        },
+        { characterName: '乔峰', maxRetries: 2, retryDelaysMs: [1, 1] },
+      ),
+    ).rejects.toThrow('Unauthorized');
+    expect(authAttempts).toBe(1);
+    expect(isRetryableSummaryRequestError(Object.assign(new Error('Too Many Requests'), { status: 429 }))).toBe(true);
+    expect(isRetryableSummaryRequestError(new Error('API 返回内容为空（finish_reason=content_filter，响应可能被内容安全策略拦截）'))).toBe(false);
   });
 
   it('triggers when one eligible character has more than the aggregate threshold', () => {

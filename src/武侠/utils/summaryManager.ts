@@ -11,7 +11,12 @@ import type {
   SummaryThresholds,
   PendingCharacterSummary,
 } from './settingsManager';
+import { isHttp429Error, type HttpStatusError } from './rateLimitRetry';
 import { requestSummaryText, resolveConfiguredTextSettings } from './summaryApiClient';
+
+export const SUMMARY_LAUNCH_INTERVAL_MS = 1500;
+export const MAX_SUMMARY_REQUEST_RETRIES = 2;
+const SUMMARY_RETRY_DELAYS_MS = [1500, 3000] as const;
 
 // =========================================
 // 类型定义
@@ -284,23 +289,61 @@ export function subscribeSummaryProgress(
   };
 }
 
-/** 有界并行执行任务；等待所有 worker 结束后再抛出意外异常。 */
+export interface ConcurrencyLimitOptions {
+  /** 相邻两次任务启动之间的最小间隔（毫秒），默认 0。 */
+  minLaunchIntervalMs?: number;
+}
+
+/**
+ * 有界并行执行任务：总活跃数严格不超过 maxConcurrency（最大并行数），
+ * 且任意两次相邻任务启动之间至少间隔 minLaunchIntervalMs。
+ * 等待所有 worker 结束后再抛出意外异常。
+ */
 export async function runWithConcurrencyLimit<T>(
   items: readonly T[],
-  concurrency: number,
+  maxConcurrency: number,
   worker: (item: T, index: number) => Promise<void>,
+  options: ConcurrencyLimitOptions = {},
 ): Promise<void> {
   let nextIndex = 0;
   const workerCount = Math.min(
     items.length,
-    Math.max(1, Math.floor(Number.isFinite(concurrency) ? concurrency : 1)),
+    Math.max(1, Math.floor(Number.isFinite(maxConcurrency) ? maxConcurrency : 1)),
+  );
+  const minLaunchIntervalMs = Math.max(
+    0,
+    Number.isFinite(options.minLaunchIntervalMs) ? (options.minLaunchIntervalMs as number) : 0,
   );
   const errors: unknown[] = [];
+
+  let lastLaunchAt = 0;
+  let launchGate: Promise<void> = Promise.resolve();
+  const acquireLaunchSlot = async (): Promise<void> => {
+    if (minLaunchIntervalMs <= 0) return;
+    const previous = launchGate;
+    let release!: () => void;
+    launchGate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      if (lastLaunchAt > 0) {
+        const waitMs = minLaunchIntervalMs - (Date.now() - lastLaunchAt);
+        if (waitMs > 0) {
+          await new Promise(resolve => globalThis.setTimeout(resolve, waitMs));
+        }
+      }
+      lastLaunchAt = Date.now();
+    } finally {
+      release();
+    }
+  };
 
   await Promise.all(Array.from({ length: workerCount }, async () => {
     while (true) {
       const index = nextIndex++;
       if (index >= items.length) return;
+      await acquireLaunchSlot();
       try {
         await worker(items[index], index);
       } catch (error) {
@@ -311,6 +354,89 @@ export async function runWithConcurrencyLimit<T>(
 
   if (errors.length > 0) {
     throw errors[0];
+  }
+}
+
+export function isRetryableSummaryRequestError(error: unknown): boolean {
+  if (isHttp429Error(error)) {
+    return true;
+  }
+
+  const httpError = error && typeof error === 'object' ? (error as HttpStatusError) : null;
+  if (typeof httpError?.status === 'number') {
+    if (httpError.status >= 400 && httpError.status < 500) {
+      return false;
+    }
+    if (httpError.status >= 500) {
+      return true;
+    }
+  }
+
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  if (
+    /已停止生成|AI 请求超时|覆盖 API 配置时必须填写|自定义 OpenAI 兼容渠道必须填写|当前环境没有可用的|内容安全策略拦截/.test(
+      message,
+    )
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function resolveSummaryRetryDelayMs(
+  error: unknown,
+  retryIndex: number,
+  retryDelaysMs: readonly number[],
+): number {
+  const httpError = error && typeof error === 'object' ? (error as HttpStatusError) : null;
+  if (typeof httpError?.retryAfterMs === 'number' && Number.isFinite(httpError.retryAfterMs) && httpError.retryAfterMs >= 0) {
+    return httpError.retryAfterMs;
+  }
+  return retryDelaysMs[retryIndex] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 1500;
+}
+
+/**
+ * 人物总结请求级有限重试：仅包住模型请求与 JSON 解析，绝不包住 ERA 持久化写回。
+ */
+export async function runWithSummaryRequestRetry<T>(
+  operation: (attempt: number) => Promise<T>,
+  options: {
+    characterName: string;
+    maxRetries?: number;
+    retryDelaysMs?: readonly number[];
+  },
+): Promise<T> {
+  const maxRetries = Math.max(0, Math.floor(options.maxRetries ?? MAX_SUMMARY_REQUEST_RETRIES));
+  const retryDelaysMs = options.retryDelaysMs ?? SUMMARY_RETRY_DELAYS_MS;
+
+  for (let retryCount = 0; ; retryCount += 1) {
+    try {
+      return await operation(retryCount + 1);
+    } catch (error) {
+      if (!isRetryableSummaryRequestError(error)) {
+        throw error;
+      }
+      if (retryCount >= maxRetries) {
+        if (maxRetries > 0) {
+          const baseMessage = error instanceof Error ? error.message : String(error);
+          const exhaustedError = new Error(`${baseMessage}（已自动重试 ${maxRetries} 次）`) as HttpStatusError;
+          if (error && typeof error === 'object' && typeof (error as HttpStatusError).status === 'number') {
+            exhaustedError.status = (error as HttpStatusError).status;
+          }
+          exhaustedError.cause = error;
+          throw exhaustedError;
+        }
+        throw error;
+      }
+
+      const delayMs = resolveSummaryRetryDelayMs(error, retryCount, retryDelaysMs);
+      dataLogger.warn(
+        `[summaryManager] 角色 ${options.characterName} 总结请求失败，将在 ${delayMs}ms 后进行第 ${retryCount + 1}/${maxRetries} 次重试:`,
+        error instanceof Error ? error.message : String(error),
+      );
+      await new Promise(resolve => globalThis.setTimeout(resolve, delayMs));
+    }
   }
 }
 
@@ -926,21 +1052,28 @@ export async function executeSummary(
     }
     dataLogger.log(`[summaryManager] 构建的提示词长度: ${prompt.length}`);
 
-    // 2. 调用总结 API
-    onProgress?.('generating');
+    // 2. 调用总结 API 并严格解析 JSON（仅在此落盘前边界执行有限重试）
     const requestSettings = resolveConfiguredTextSettings(settings, 'summary');
-    dataLogger.log('[summaryManager] 调用总结 API...', {
-      apiMode: requestSettings.apiMode,
-      source: requestSettings.apiConfig.source,
-      stream: requestSettings.stream,
-    });
-    const response = await requestSummaryText({ prompt, settings });
-    if (result.audit) result.audit.modelOutput = response;
-    dataLogger.log(`[summaryManager] 收到响应，长度: ${response.length}`);
+    const summaryEntries = await runWithSummaryRequestRetry(
+      async attempt => {
+        onProgress?.('generating');
+        dataLogger.log('[summaryManager] 调用总结 API...', {
+          character: character.displayName,
+          attempt,
+          apiMode: requestSettings.apiMode,
+          source: requestSettings.apiConfig.source,
+          stream: requestSettings.stream,
+        });
+        const response = await requestSummaryText({ prompt, settings });
+        if (result.audit) result.audit.modelOutput = response;
+        dataLogger.log(`[summaryManager] 收到响应，长度: ${response.length}`);
 
-    onProgress?.('validating');
-    // 3. 严格解析模型返回的多条阶段记忆 JSON
-    const summaryEntries = parseSummaryResponse(response, Object.keys(compressionPlan.sourceEntries).length);
+        onProgress?.('validating');
+        // 3. 严格解析模型返回的多条阶段记忆 JSON
+        return parseSummaryResponse(response, Object.keys(compressionPlan.sourceEntries).length);
+      },
+      { characterName: character.displayName },
+    );
 
     // 模型请求并行，但每个人物的最终重读、冲突检查和 ERA 写回必须串行。
     // 在取得写回队列后再重读，确保等待队列期间新增的经历也能被保留。
@@ -1076,11 +1209,12 @@ export async function executeAllPendingSummaries(
     startedAt,
     message: source === 'automatic' ? '自动人物总结已启动' : '手动人物总结已启动',
   });
-  dataLogger.log(`[summaryManager] 开始批量总结，共 ${targetCharacters.length} 个角色，并行数 ${settings.summaryConcurrency || 2}`);
-
-  const concurrency = Math.max(
+  const maxConcurrency = Math.max(
     1,
     Math.min(5, Math.floor(Number.isFinite(settings.summaryConcurrency) ? settings.summaryConcurrency : 2)),
+  );
+  dataLogger.log(
+    `[summaryManager] 开始批量总结，共 ${targetCharacters.length} 个角色，最大并行数 ${maxConcurrency}，相邻启动间隔 ${SUMMARY_LAUNCH_INTERVAL_MS}ms`,
   );
 
   const updateCharacterPhase = (characterId: string, phase: SummaryCharacterPhase) => {
@@ -1096,7 +1230,7 @@ export async function executeAllPendingSummaries(
   };
 
   try {
-    await runWithConcurrencyLimit(targetCharacters, concurrency, async (character, index) => {
+    await runWithConcurrencyLimit(targetCharacters, maxConcurrency, async (character, index) => {
       const snapshot = getSummaryProgressSnapshot();
       publishSummaryProgress({
         activeCharacters: [
@@ -1158,10 +1292,7 @@ export async function executeAllPendingSummaries(
           ? `人物总结完成：${character.displayName}`
           : `人物总结失败：${character.displayName}`,
       });
-
-      // 保留轻微节流，避免同一 worker 连续补位时瞬间发出下一批请求。
-      await new Promise(resolve => setTimeout(resolve, 100));
-    });
+    }, { minLaunchIntervalMs: SUMMARY_LAUNCH_INTERVAL_MS });
 
     result.results = resultsByIndex.filter((item): item is CharacterSummaryResult => item !== undefined);
     result.totalProcessed = result.results.length;
@@ -1184,7 +1315,8 @@ export async function executeAllPendingSummaries(
       totalProcessed: result.totalProcessed,
       totalSuccess: result.totalSuccess,
       totalFailed: result.totalFailed,
-      concurrency,
+      maxConcurrency,
+      launchIntervalMs: SUMMARY_LAUNCH_INTERVAL_MS,
     });
     publishSummaryProgress({
       active: false,

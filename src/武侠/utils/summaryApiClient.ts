@@ -89,49 +89,284 @@ function getSillyTavernApi(): SillyTavernApiLike | null {
   return localSillyTavern || parentWindow?.SillyTavern || null;
 }
 
-function parseStreamingChunk(line: string): string {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith('data:')) {
-    return '';
-  }
-
-  const payload = trimmed.slice(5).trim();
-  if (!payload || payload === '[DONE]') {
-    return '';
-  }
-
-  try {
-    const parsed = JSON.parse(payload) as {
-      choices?: Array<{ delta?: { content?: string }; message?: { content?: string }; text?: string }>;
-      content?: string;
+interface ChatCompletionPayloadLike {
+  choices?: Array<{
+    delta?: {
+      content?: unknown;
+      reasoning_content?: unknown;
+      reasoning?: unknown;
+      thought?: unknown;
     };
-    return parsed.choices?.[0]?.delta?.content
-      || parsed.choices?.[0]?.message?.content
-      || parsed.choices?.[0]?.text
-      || parsed.content
-      || '';
-  } catch {
-    return '';
-  }
+    message?: {
+      content?: unknown;
+      reasoning_content?: unknown;
+      reasoning?: unknown;
+      thought?: unknown;
+    };
+    text?: unknown;
+    finish_reason?: unknown;
+  }>;
+  content?: unknown;
+  error?: unknown;
+  usage?: {
+    completion_tokens?: unknown;
+    completion_tokens_details?: {
+      reasoning_tokens?: unknown;
+    };
+  };
 }
 
-function extractResponseContent(rawText: string, parsedData: unknown): string {
-  const data = parsedData as {
-    choices?: Array<{ message?: { content?: string }; text?: string }>;
-    content?: string;
-  } | null;
+function extractTextFromContentField(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map(part => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object') {
+          const item = part as { text?: unknown; content?: unknown };
+          if (typeof item.text === 'string') return item.text;
+          if (typeof item.content === 'string') return item.content;
+        }
+        return '';
+      })
+      .join('');
+  }
+  return '';
+}
 
-  if (data?.choices?.[0]?.message?.content) {
-    return data.choices[0].message.content.trim();
+function formatEmbeddedApiError(errorValue: unknown): { message: string; status?: number } | null {
+  if (!errorValue) {
+    return null;
   }
-  if (data?.choices?.[0]?.text) {
-    return data.choices[0].text.trim();
+  if (typeof errorValue === 'string') {
+    const trimmed = errorValue.trim();
+    return trimmed ? { message: trimmed } : null;
   }
-  if (typeof data?.content === 'string') {
+  if (typeof errorValue === 'object') {
+    const err = errorValue as {
+      message?: unknown;
+      code?: unknown;
+      type?: unknown;
+      status?: unknown;
+    };
+    const parts: string[] = [];
+    if (typeof err.message === 'string' && err.message.trim()) {
+      parts.push(err.message.trim());
+    }
+    if (typeof err.type === 'string' && err.type.trim()) {
+      parts.push(`type=${err.type.trim()}`);
+    }
+    if ((typeof err.code === 'string' || typeof err.code === 'number') && String(err.code).trim()) {
+      parts.push(`code=${String(err.code).trim()}`);
+    }
+    const rawStatus = err.status ?? err.code;
+    const numericStatus = typeof rawStatus === 'number'
+      ? rawStatus
+      : typeof rawStatus === 'string' && /^\d{3}$/.test(rawStatus.trim())
+        ? Number(rawStatus.trim())
+        : undefined;
+    if (parts.length > 0) {
+      return { message: parts.join('；'), status: numericStatus };
+    }
+    try {
+      const serialized = JSON.stringify(errorValue);
+      if (serialized && serialized !== '{}') {
+        return { message: serialized.slice(0, 180), status: numericStatus };
+      }
+    } catch {
+      // Ignore serialization errors.
+    }
+  }
+  return null;
+}
+
+function hasNonEmptyReasoningText(target: {
+  reasoning_content?: unknown;
+  reasoning?: unknown;
+  thought?: unknown;
+} | undefined): boolean {
+  if (!target) return false;
+  return [target.reasoning_content, target.reasoning, target.thought].some(
+    field => typeof field === 'string' && field.trim().length > 0,
+  );
+}
+
+function formatRawResponsePreview(rawText: string): string {
+  const compact = rawText
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!compact) return '';
+  return compact.length <= 180 ? compact : `${compact.slice(0, 180)}…`;
+}
+
+function parseStreamingLines(rawText: string): {
+  content: string;
+  finishReason: string;
+  hasReasoning: boolean;
+  embeddedError: { message: string; status?: number } | null;
+  completionTokens?: number;
+  reasoningTokens?: number;
+} {
+  let content = '';
+  let finishReason = '';
+  let hasReasoning = false;
+  let embeddedError: { message: string; status?: number } | null = null;
+  let completionTokens: number | undefined;
+  let reasoningTokens: number | undefined;
+
+  for (const line of rawText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) {
+      continue;
+    }
+
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === '[DONE]') {
+      continue;
+    }
+
+    try {
+      const parsed = JSON.parse(payload) as ChatCompletionPayloadLike;
+      if (!embeddedError && parsed.error) {
+        embeddedError = formatEmbeddedApiError(parsed.error);
+      }
+      const choice = parsed.choices?.[0];
+      if (choice) {
+        content += extractTextFromContentField(choice.delta?.content)
+          || extractTextFromContentField(choice.message?.content)
+          || (typeof choice.text === 'string' ? choice.text : '');
+        if (typeof choice.finish_reason === 'string' && choice.finish_reason.trim()) {
+          finishReason = choice.finish_reason.trim();
+        }
+        if (hasNonEmptyReasoningText(choice.delta) || hasNonEmptyReasoningText(choice.message)) {
+          hasReasoning = true;
+        }
+      } else if (typeof parsed.content === 'string') {
+        content += parsed.content;
+      }
+      if (typeof parsed.usage?.completion_tokens === 'number') {
+        completionTokens = parsed.usage.completion_tokens;
+      }
+      if (typeof parsed.usage?.completion_tokens_details?.reasoning_tokens === 'number') {
+        reasoningTokens = parsed.usage.completion_tokens_details.reasoning_tokens;
+        if (reasoningTokens > 0) {
+          hasReasoning = true;
+        }
+      }
+    } catch {
+      // Ignore malformed SSE chunks and continue inspecting remaining lines.
+    }
+  }
+
+  return {
+    content: content.trim(),
+    finishReason,
+    hasReasoning,
+    embeddedError,
+    completionTokens,
+    reasoningTokens,
+  };
+}
+
+export function extractResponseContent(rawText: string, parsedData: unknown): string {
+  const data = parsedData && typeof parsedData === 'object'
+    ? parsedData as ChatCompletionPayloadLike
+    : null;
+
+  const choice = data?.choices?.[0];
+  const messageContent = extractTextFromContentField(choice?.message?.content).trim();
+  if (messageContent) {
+    return messageContent;
+  }
+  if (typeof choice?.text === 'string' && choice.text.trim()) {
+    return choice.text.trim();
+  }
+  if (typeof data?.content === 'string' && data.content.trim()) {
     return data.content.trim();
   }
 
-  return rawText.split(/\r?\n/).map(parseStreamingChunk).join('').trim();
+  const streamed = parseStreamingLines(rawText);
+  if (streamed.content) {
+    return streamed.content;
+  }
+
+  const embeddedError = formatEmbeddedApiError(data?.error) || streamed.embeddedError;
+  if (embeddedError) {
+    const apiError = new Error(`API 返回错误：${embeddedError.message}`) as HttpStatusError;
+    if (embeddedError.status !== undefined) {
+      apiError.status = embeddedError.status;
+    }
+    throw apiError;
+  }
+
+  const finishReason = (
+    typeof choice?.finish_reason === 'string' && choice.finish_reason.trim()
+      ? choice.finish_reason.trim()
+      : streamed.finishReason
+  );
+  const completionTokens = typeof data?.usage?.completion_tokens === 'number'
+    ? data.usage.completion_tokens
+    : streamed.completionTokens;
+  const reasoningTokens = typeof data?.usage?.completion_tokens_details?.reasoning_tokens === 'number'
+    ? data.usage.completion_tokens_details.reasoning_tokens
+    : streamed.reasoningTokens;
+  const hasReasoning = hasNonEmptyReasoningText(choice?.message)
+    || hasNonEmptyReasoningText(choice?.delta)
+    || streamed.hasReasoning
+    || (typeof reasoningTokens === 'number' && reasoningTokens > 0);
+
+  const tokenParts: string[] = [];
+  if (typeof completionTokens === 'number') {
+    tokenParts.push(`completion_tokens=${completionTokens}`);
+  }
+  if (typeof reasoningTokens === 'number') {
+    tokenParts.push(`reasoning_tokens=${reasoningTokens}`);
+  }
+  const tokenDetail = tokenParts.length > 0 ? `，${tokenParts.join('，')}` : '';
+
+  if (finishReason === 'length') {
+    const reasonHint = hasReasoning
+      ? '推理过程耗尽输出额度'
+      : '输出达到 max_tokens 上限，可能被推理/思考过程耗尽额度';
+    throw new Error(`API 返回内容为空（finish_reason=length，${reasonHint}${tokenDetail}）`);
+  }
+
+  if (/content_filter|safety|recitation|prohibited/i.test(finishReason)) {
+    throw new Error(`API 返回内容为空（finish_reason=${finishReason}，响应可能被内容安全策略拦截）`);
+  }
+
+  if (hasReasoning) {
+    const finishPart = finishReason ? `，finish_reason=${finishReason}` : '';
+    throw new Error(`API 返回内容为空（模型仅返回了推理内容，未输出正文${finishPart}${tokenDetail}）`);
+  }
+
+  if (!rawText.trim()) {
+    throw new Error('API 返回内容为空（HTTP 200 但响应体为空）');
+  }
+
+  const diagnosticParts: string[] = [];
+  if (finishReason) {
+    diagnosticParts.push(`finish_reason=${finishReason}`);
+  }
+  if (Array.isArray(data?.choices)) {
+    diagnosticParts.push(`choices=${data.choices.length}`);
+  }
+  if (tokenParts.length > 0) {
+    diagnosticParts.push(...tokenParts);
+  }
+  const preview = formatRawResponsePreview(rawText);
+  if (preview) {
+    diagnosticParts.push(`响应预览：${preview}`);
+  }
+
+  throw new Error(
+    diagnosticParts.length > 0
+      ? `API 返回内容为空（${diagnosticParts.join('；')}）`
+      : 'API 返回内容为空',
+  );
 }
 
 function extractTextResponse(response: string | GenerateToolCallResult): string {
@@ -307,7 +542,6 @@ function buildCustomGenerateBody({
     chat_completion_source: 'custom',
     group_names: [],
     include_reasoning: false,
-    reasoning_effort: 'medium',
     enable_web_search: false,
     request_images: false,
     custom_prompt_post_processing: 'strict',
