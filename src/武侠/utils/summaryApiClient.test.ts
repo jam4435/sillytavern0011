@@ -44,6 +44,50 @@ describe('summaryApiClient HTTP 错误元数据与响应诊断', () => {
     const requestInit = fetchMock.mock.calls[0]?.[1] as { body?: string };
     const parsedBody = JSON.parse(requestInit.body || '{}') as Record<string, unknown>;
     expect(parsedBody).not.toHaveProperty('reasoning_effort');
+    expect(parsedBody.max_tokens).toBe(16384);
+  });
+
+  it('上游因 max_tokens 超限返回 400 时自动降档重试', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        statusText: 'Bad Request',
+        headers: { get: vi.fn(() => null) },
+        text: vi.fn(async () => '{"error":{"message":"max_tokens exceeds model limit 8192"}}'),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: { get: vi.fn(() => null) },
+        text: vi.fn(async () => '{"choices":[{"message":{"content":"{\\"阶段\\":\\"成功\\"}"}}]}'),
+      });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('SillyTavern', {
+      getRequestHeaders: vi.fn(() => ({ 'X-Test': 'true' })),
+    });
+
+    const result = await requestConfiguredText({
+      prompt: '测试提示词',
+      settings: {
+        apiMode: 'custom',
+        apiConfig: {
+          source: 'custom',
+          apiurl: 'https://example.test/v1',
+          key: 'test-key',
+          model: 'test-model',
+        },
+        stream: false,
+      },
+    });
+
+    expect(result).toBe('{"阶段":"成功"}');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstBody = JSON.parse((fetchMock.mock.calls[0]?.[1] as { body?: string }).body || '{}');
+    const secondBody = JSON.parse((fetchMock.mock.calls[1]?.[1] as { body?: string }).body || '{}');
+    expect(firstBody.max_tokens).toBe(16384);
+    expect(secondBody.max_tokens).toBe(8192);
   });
 
   it('extractResponseContent 在 finish_reason=length 且内容为空时给出明确诊断', () => {

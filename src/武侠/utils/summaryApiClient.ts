@@ -9,7 +9,8 @@ import { parseRetryAfterMs, type HttpStatusError } from './rateLimitRetry';
 const CUSTOM_GENERATE_URL = '/api/backends/chat-completions/generate';
 const STATUS_URL = '/api/backends/chat-completions/status';
 const DEFAULT_TIMEOUT_MS = 360000;
-const DEFAULT_CUSTOM_MAX_TOKENS = 4096;
+const DEFAULT_CUSTOM_MAX_TOKENS = 16384;
+const CUSTOM_MAX_TOKENS_FALLBACKS = [DEFAULT_CUSTOM_MAX_TOKENS, 8192, 4096] as const;
 
 interface SummaryRequestOptions {
   prompt: string;
@@ -518,14 +519,20 @@ function installSkipWIANHooks(enabled: boolean): () => void {
   };
 }
 
+function isMaxTokensLimitError(status: number, message: string): boolean {
+  return status === 400 && /max_tokens|max_completion_tokens|maximum.*token/i.test(message);
+}
+
 function buildCustomGenerateBody({
   prompt,
   apiConfig,
   shouldStream,
+  maxTokens = DEFAULT_CUSTOM_MAX_TOKENS,
 }: {
   prompt: string;
   apiConfig: SummaryApiConfig;
   shouldStream: boolean;
+  maxTokens?: number;
 }): Record<string, unknown> {
   return {
     messages: [
@@ -535,7 +542,7 @@ function buildCustomGenerateBody({
       },
     ],
     model: normalizeModelName(apiConfig.model),
-    max_tokens: DEFAULT_CUSTOM_MAX_TOKENS,
+    max_tokens: maxTokens,
     temperature: 0.7,
     top_p: 0.95,
     stream: shouldStream,
@@ -572,37 +579,48 @@ async function requestCustomChatCompletion({
   const timeoutHandle = window.setTimeout(() => controller.abort('timeout'), timeoutMs);
 
   try {
-    const response = await fetch(CUSTOM_GENERATE_URL, {
-      method: 'POST',
-      headers: { ...stApi.getRequestHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildCustomGenerateBody({ prompt, apiConfig, shouldStream })),
-      signal: controller.signal,
-    });
+    for (let attemptIndex = 0; attemptIndex < CUSTOM_MAX_TOKENS_FALLBACKS.length; attemptIndex += 1) {
+      const maxTokens = CUSTOM_MAX_TOKENS_FALLBACKS[attemptIndex];
+      const response = await fetch(CUSTOM_GENERATE_URL, {
+        method: 'POST',
+        headers: { ...stApi.getRequestHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildCustomGenerateBody({ prompt, apiConfig, shouldStream, maxTokens })),
+        signal: controller.signal,
+      });
 
-    const rawText = await response.text();
-    if (!response.ok) {
-      const message = rawText.trim() || response.statusText || `HTTP ${response.status}`;
-      const httpError = new Error(message) as HttpStatusError;
-      httpError.status = response.status;
-      const retryAfterMs = parseRetryAfterMs(response.headers.get('Retry-After'));
-      if (retryAfterMs !== null) {
-        httpError.retryAfterMs = retryAfterMs;
+      const rawText = await response.text();
+      if (!response.ok) {
+        const message = rawText.trim() || response.statusText || `HTTP ${response.status}`;
+        if (
+          attemptIndex < CUSTOM_MAX_TOKENS_FALLBACKS.length - 1
+          && isMaxTokensLimitError(response.status, message)
+        ) {
+          continue;
+        }
+        const httpError = new Error(message) as HttpStatusError;
+        httpError.status = response.status;
+        const retryAfterMs = parseRetryAfterMs(response.headers.get('Retry-After'));
+        if (retryAfterMs !== null) {
+          httpError.retryAfterMs = retryAfterMs;
+        }
+        throw httpError;
       }
-      throw httpError;
+
+      let parsedData: unknown = null;
+      try {
+        parsedData = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        parsedData = null;
+      }
+
+      const content = extractResponseContent(rawText, parsedData);
+      if (!content) {
+        throw new Error('API 返回内容为空');
+      }
+      return content;
     }
 
-    let parsedData: unknown = null;
-    try {
-      parsedData = rawText ? JSON.parse(rawText) : null;
-    } catch {
-      parsedData = null;
-    }
-
-    const content = extractResponseContent(rawText, parsedData);
-    if (!content) {
-      throw new Error('API 返回内容为空');
-    }
-    return content;
+    throw new Error('API 返回内容为空');
   } catch (error) {
     if (isAbortError(error)) {
       if (controller.signal.reason === 'timeout') {
