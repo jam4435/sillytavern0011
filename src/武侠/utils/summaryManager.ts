@@ -16,6 +16,7 @@ import { requestSummaryText, resolveConfiguredTextSettings } from './summaryApiC
 
 export const SUMMARY_LAUNCH_INTERVAL_MS = 1500;
 export const MAX_SUMMARY_REQUEST_RETRIES = 2;
+export const SUMMARY_CHUNK_MAX_ENTRIES = 40;
 const SUMMARY_RETRY_DELAYS_MS = [1500, 3000] as const;
 
 // =========================================
@@ -827,16 +828,58 @@ export function getPendingQueueStatus(): {
 // 提示词构建
 // =========================================
 
+export interface SummaryPromptChunkContext {
+  /** 当前分段序号（从 1 开始） */
+  index: number;
+  /** 总分段数 */
+  total: number;
+  /** 前序分段已使用的阶段记忆键名，用于提示模型避免重名 */
+  existingKeys?: string[];
+}
+
+/**
+ * 当待压缩人物经历超过 maxEntriesPerChunk（默认 40 条）时，
+ * 按原顺序均衡切分为多个不超过上限的分段，避免单次请求上下文与输出过长。
+ */
+export function splitBiographyIntoChunks(
+  sourceEntries: Record<string, string>,
+  maxEntriesPerChunk = SUMMARY_CHUNK_MAX_ENTRIES,
+): Array<Record<string, string>> {
+  const entries = Object.entries(sourceEntries);
+  if (entries.length === 0) return [];
+
+  const limit = Math.max(1, Math.floor(Number.isFinite(maxEntriesPerChunk) ? maxEntriesPerChunk : SUMMARY_CHUNK_MAX_ENTRIES));
+  if (entries.length <= limit) {
+    return [{ ...sourceEntries }];
+  }
+
+  const chunkCount = Math.ceil(entries.length / limit);
+  const baseSize = Math.floor(entries.length / chunkCount);
+  const remainder = entries.length % chunkCount;
+  const chunks: Array<Record<string, string>> = [];
+
+  let offset = 0;
+  for (let i = 0; i < chunkCount; i += 1) {
+    const size = baseSize + (i < remainder ? 1 : 0);
+    chunks.push(Object.fromEntries(entries.slice(offset, offset + size)));
+    offset += size;
+  }
+
+  return chunks;
+}
+
 /**
  * 根据模板构建角色总结提示词
  *
  * @param template 提示词模板
  * @param character 待总结的角色信息
+ * @param chunkContext 分段总结上下文（仅超过分段阈值时传入）
  * @returns 构建后的提示词
  */
 export function formatPromptForCharacter(
   template: string,
   character: PendingCharacterSummary,
+  chunkContext?: SummaryPromptChunkContext,
 ): string {
   const biographyText = formatBiographyForPrompt(character.biography);
   const formattedPrompt = template
@@ -844,15 +887,26 @@ export function formatPromptForCharacter(
     .replace(/\{\{biographyEntries\}\}/g, biographyText);
 
   // 默认模板已明确模型输出原样写回；旧版自定义模板也必须补上这一约束。
-  if (template.includes('模型返回的键名和值按原样写回')) {
-    return formattedPrompt;
+  const basePrompt = template.includes('模型返回的键名和值按原样写回')
+    ? formattedPrompt
+    : formattedPrompt +
+      '\n\n【本次压缩的强制要求】\n' +
+      '本次输入包含该人物当前全部人物经历，包括原始经历和已有阶段记忆。必须将全部输入条目中的重要事实整合进返回的阶段记忆，不得只总结一部分。近期经历也必须纳入总结，并保留与当前剧情有关的关键细节、个人视角和心绪。只依据输入内容，不得编造事实。\n' +
+      '输出必须是严格合法的 JSON 对象，以自然阶段总结名称为键，以完整阶段记忆文本为值。不要添加“阶段经历N-”编号前缀。模型返回的键名和值按原样写回；程序只解析 JSON 结构并做基本键值校验，不会重命名键、清理或改写值、补写日期、规范日期范围。本段规则优先于模板中任何旧的日期自动补齐或阶段编号要求。\n' +
+      '只输出 JSON，不要添加 Markdown 代码围栏或解释文字。确保每个键对应非空字符串，整个对象可被 JSON.parse 直接解析。';
+
+  if (!chunkContext || chunkContext.total <= 1) {
+    return basePrompt;
   }
 
-  return formattedPrompt +
-    '\n\n【本次压缩的强制要求】\n' +
-    '本次输入包含该人物当前全部人物经历，包括原始经历和已有阶段记忆。必须将全部输入条目中的重要事实整合进返回的阶段记忆，不得只总结一部分。近期经历也必须纳入总结，并保留与当前剧情有关的关键细节、个人视角和心绪。只依据输入内容，不得编造事实。\n' +
-    '输出必须是严格合法的 JSON 对象，以自然阶段总结名称为键，以完整阶段记忆文本为值。不要添加“阶段经历N-”编号前缀。模型返回的键名和值按原样写回；程序只解析 JSON 结构并做基本键值校验，不会重命名键、清理或改写值、补写日期、规范日期范围。本段规则优先于模板中任何旧的日期自动补齐或阶段编号要求。\n' +
-    '只输出 JSON，不要添加 Markdown 代码围栏或解释文字。确保每个键对应非空字符串，整个对象可被 JSON.parse 直接解析。';
+  const existingKeysLine = chunkContext.existingKeys && chunkContext.existingKeys.length > 0
+    ? `\n前序分段已使用以下阶段名称，本段键名请勿与之重复：${chunkContext.existingKeys.join('、')}`
+    : '';
+
+  return basePrompt +
+    `\n\n【分段总结说明（第 ${chunkContext.index}/${chunkContext.total} 段）】\n` +
+    `该人物经历条目较多，已拆分为 ${chunkContext.total} 段依次压缩；本次输入仅包含第 ${chunkContext.index} 段经历。请仅依据本段提供的条目输出严格合法的 JSON 对象，不要编造或假设其他分段的内容。` +
+    existingKeysLine;
 }
 
 // =========================================
@@ -1036,44 +1090,110 @@ export async function executeSummary(
       return result;
     }
 
-    const sourceCharacter: PendingCharacterSummary = {
-      ...character,
-      entriesCount: Object.keys(compressionPlan.sourceEntries).length,
-      biography: compressionPlan.sourceEntries,
-    };
-
-    // 1. 将该人物的全部经历（包括已有阶段记忆）一次性发送给模型。
-    const prompt = formatPromptForCharacter(settings.promptTemplate, sourceCharacter);
     if (captureAudit) {
       result.audit = {
         sourceEntries: { ...compressionPlan.sourceEntries },
         modelOutput: '',
       };
     }
-    dataLogger.log(`[summaryManager] 构建的提示词长度: ${prompt.length}`);
+
+    // 1. 超过 40 条经历时按原顺序均衡分段依次总结，避免单次请求过长或推理耗尽额度。
+    const chunks = splitBiographyIntoChunks(compressionPlan.sourceEntries);
+    const totalSourceCount = Object.keys(compressionPlan.sourceEntries).length;
+    if (chunks.length > 1) {
+      dataLogger.log(
+        `[summaryManager] 角色 ${character.displayName} 共有 ${totalSourceCount} 条经历（超过 ${SUMMARY_CHUNK_MAX_ENTRIES} 条），将分 ${chunks.length} 段依次总结`,
+      );
+    }
 
     // 2. 调用总结 API 并严格解析 JSON（仅在此落盘前边界执行有限重试）
     const requestSettings = resolveConfiguredTextSettings(settings, 'summary');
-    const summaryEntries = await runWithSummaryRequestRetry(
-      async attempt => {
-        onProgress?.('generating');
-        dataLogger.log('[summaryManager] 调用总结 API...', {
-          character: character.displayName,
-          attempt,
-          apiMode: requestSettings.apiMode,
-          source: requestSettings.apiConfig.source,
-          stream: requestSettings.stream,
-        });
-        const response = await requestSummaryText({ prompt, settings });
-        if (result.audit) result.audit.modelOutput = response;
-        dataLogger.log(`[summaryManager] 收到响应，长度: ${response.length}`);
+    const summaryEntries: Record<string, string> = {};
+    const rawChunkOutputs: string[] = [];
 
-        onProgress?.('validating');
-        // 3. 严格解析模型返回的多条阶段记忆 JSON
-        return parseSummaryResponse(response, Object.keys(compressionPlan.sourceEntries).length);
-      },
-      { characterName: character.displayName },
-    );
+    for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+      const chunkEntries = chunks[chunkIndex];
+      const chunkEntryCount = Object.keys(chunkEntries).length;
+      const chunkCharacter: PendingCharacterSummary = {
+        ...character,
+        entriesCount: chunkEntryCount,
+        biography: chunkEntries,
+      };
+      const chunkContext: SummaryPromptChunkContext | undefined = chunks.length > 1
+        ? {
+          index: chunkIndex + 1,
+          total: chunks.length,
+          existingKeys: Object.keys(summaryEntries),
+        }
+        : undefined;
+      const prompt = formatPromptForCharacter(settings.promptTemplate, chunkCharacter, chunkContext);
+      dataLogger.log(
+        `[summaryManager] 构建提示词完成（${character.displayName}${chunks.length > 1 ? ` 第 ${chunkIndex + 1}/${chunks.length} 段，${chunkEntryCount} 条` : ''}），长度: ${prompt.length}`,
+      );
+
+      const chunkResult = await runWithSummaryRequestRetry(
+        async attempt => {
+          onProgress?.('generating');
+          dataLogger.log('[summaryManager] 调用总结 API...', {
+            character: character.displayName,
+            chunk: chunks.length > 1 ? `${chunkIndex + 1}/${chunks.length}` : '1/1',
+            attempt,
+            apiMode: requestSettings.apiMode,
+            source: requestSettings.apiConfig.source,
+            stream: requestSettings.stream,
+          });
+          const response = await requestSummaryText({ prompt, settings });
+          if (result.audit) {
+            result.audit.modelOutput = chunks.length > 1
+              ? [...rawChunkOutputs, `【第 ${chunkIndex + 1}/${chunks.length} 段】\n${response}`].join('\n\n')
+              : response;
+          }
+          dataLogger.log(`[summaryManager] 收到响应，长度: ${response.length}`);
+
+          onProgress?.('validating');
+          // 3. 严格解析模型返回的多条阶段记忆 JSON
+          const parsedChunk = parseSummaryResponse(response, chunkEntryCount);
+          if (chunks.length > 1) {
+            const duplicatedKeys = Object.keys(parsedChunk).filter(key =>
+              Object.prototype.hasOwnProperty.call(summaryEntries, key),
+            );
+            if (duplicatedKeys.length > 0) {
+              throw new Error(
+                `分段总结第 ${chunkIndex + 1}/${chunks.length} 段返回的阶段记忆名称与前序分段重复（${duplicatedKeys.join('、')}）`,
+              );
+            }
+          }
+          return { parsedChunk, response };
+        },
+        {
+          characterName: chunks.length > 1
+            ? `${character.displayName}（第 ${chunkIndex + 1}/${chunks.length} 段）`
+            : character.displayName,
+        },
+      );
+
+      rawChunkOutputs.push(
+        chunks.length > 1
+          ? `【第 ${chunkIndex + 1}/${chunks.length} 段】\n${chunkResult.response}`
+          : chunkResult.response,
+      );
+      for (const [key, value] of Object.entries(chunkResult.parsedChunk)) {
+        Object.defineProperty(summaryEntries, key, {
+          value,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+
+      if (chunkIndex < chunks.length - 1) {
+        await new Promise(resolve => globalThis.setTimeout(resolve, SUMMARY_LAUNCH_INTERVAL_MS));
+      }
+    }
+
+    if (result.audit && chunks.length > 1) {
+      result.audit.modelOutput = JSON.stringify(summaryEntries, null, 2);
+    }
 
     // 模型请求并行，但每个人物的最终重读、冲突检查和 ERA 写回必须串行。
     // 在取得写回队列后再重读，确保等待队列期间新增的经历也能被保留。

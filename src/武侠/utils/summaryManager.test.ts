@@ -11,6 +11,8 @@ import {
   runWithConcurrencyLimit,
   runWithSummaryRequestRetry,
   isRetryableSummaryRequestError,
+  splitBiographyIntoChunks,
+  SUMMARY_CHUNK_MAX_ENTRIES,
 } from './summaryManager';
 
 describe('summaryManager biography compression', () => {
@@ -438,6 +440,49 @@ describe('summaryManager biography compression', () => {
     expect(prompt).toContain('初入江湖: （1200.11.1~1200.11.5）已压缩阶段记忆');
     expect(prompt).toContain('经历1: （1200.11.1）原始经历');
     expect(prompt).not.toContain('$summaryStageMemoryKeys');
+  });
+
+  it('splits biographies with more than 40 entries into balanced ordered chunks', () => {
+    expect(SUMMARY_CHUNK_MAX_ENTRIES).toBe(40);
+
+    const forty = makeBiography(40);
+    const single = splitBiographyIntoChunks(forty);
+    expect(single).toHaveLength(1);
+    expect(Object.keys(single[0])).toHaveLength(40);
+
+    const fortyOne = makeBiography(41);
+    const twoChunks = splitBiographyIntoChunks(fortyOne);
+    expect(twoChunks.map(chunk => Object.keys(chunk).length)).toEqual([21, 20]);
+    expect(Object.keys(twoChunks[0])[0]).toBe('经历1');
+    expect(Object.keys(twoChunks[0])[20]).toBe('经历21');
+    expect(Object.keys(twoChunks[1])[0]).toBe('经历22');
+    expect(Object.keys(twoChunks[1])[19]).toBe('经历41');
+
+    const eightyFive = makeBiography(85);
+    const threeChunks = splitBiographyIntoChunks(eightyFive);
+    expect(threeChunks.map(chunk => Object.keys(chunk).length)).toEqual([29, 28, 28]);
+    expect(threeChunks.every(chunk => Object.keys(chunk).length <= 40)).toBe(true);
+  });
+
+  it('appends chunk instructions and prior keys only for multi-chunk summaries', () => {
+    const character = {
+      characterId: 'character:段誉',
+      displayName: '段誉',
+      entriesCount: 1,
+      biography: { 经历1: '（1092.3.1）初入无量山' },
+    };
+    const template = '角色：{{characterName}}\n{{biographyEntries}}\n模型返回的键名和值按原样写回';
+
+    const singlePrompt = formatPromptForCharacter(template, character);
+    expect(singlePrompt).not.toContain('分段总结说明');
+
+    const chunk2Prompt = formatPromptForCharacter(template, character, {
+      index: 2,
+      total: 3,
+      existingKeys: ['无量山奇遇', '万劫谷脱险'],
+    });
+    expect(chunk2Prompt).toContain('【分段总结说明（第 2/3 段）】');
+    expect(chunk2Prompt).toContain('无量山奇遇、万劫谷脱险');
   });
 });
 
