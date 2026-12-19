@@ -9,6 +9,7 @@ import {
   syncParticipationOutcomeStates,
 } from './era-world-events.js';
 import { attachEventMetadata, deriveEventRuntimeDescriptor } from './era-utils.js';
+import * as writeHelper from './era-write-helper.js';
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const isRecord = (value: unknown): value is Record<string, any> =>
@@ -186,10 +187,26 @@ describe('world event archive', () => {
     );
   });
 
+  it('stops strict settlement when the participation ending migration is not confirmed', async () => {
+    const variables = { stat_data: { 参与事件: { [eventName]: participation('') }, 前端变量: { 事件结局状态: {} } } };
+    vi.mocked(globalThis.getVariables).mockResolvedValue(clone(variables) as never);
+    const write = vi.spyOn(writeHelper, 'writeEraTransaction').mockResolvedValue(false);
+    try {
+      await expect(syncParticipationOutcomeStates({ [eventName]: eventDefinition }, variables, {
+        requireConfirmedSettlement: true,
+      })).rejects.toThrow('结局迁移未确认');
+      expect(eventEmitMock).not.toHaveBeenCalledWith('wuxia:directVariableWriteDone', expect.anything());
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it('reports archive persistence failure so settlement can retain participation', async () => {
+    const failureName = '射雕第七回03-归档失败夹具';
+    const failureDefinition = attachEventMetadata({ ...eventDefinition }, deriveEventRuntimeDescriptor(failureName));
     const variables = {
       stat_data: {
-        参与事件: { [eventName]: participation() },
+        参与事件: { [failureName]: participation() },
         世界事件: {},
       },
     };
@@ -198,8 +215,8 @@ describe('world event archive', () => {
       throw new Error('write failed');
     });
 
-    await expect(ensureWorldEventsArchived([eventName], { [eventName]: eventDefinition })).resolves.toBe(false);
-    expect(variables.stat_data.参与事件[eventName]).toEqual(participation());
+    await expect(ensureWorldEventsArchived([failureName], { [failureName]: failureDefinition })).resolves.toBe(false);
+    expect(variables.stat_data.参与事件[failureName]).toEqual(participation());
   });
 
   it('does not rewrite an existing archive when settlement retries', async () => {
@@ -244,6 +261,14 @@ describe('world event archive', () => {
 
     expect(variables.stat_data.世界事件[eventName].概要).toBe(eventDefinition.事件概要);
     expect(variables.stat_data.前端变量.事件结局状态).toEqual({});
+  });
+
+  it('旧档补录未落库不能报告归档成功', async () => {
+    const variables = { stat_data: { 事件系统: { 已完成事件: { [eventName]: 0 } }, 世界事件: {} } };
+    vi.mocked(globalThis.getVariables).mockReturnValue(variables as never);
+    vi.spyOn(writeHelper, 'writeDirectInsert').mockResolvedValue(false);
+    await expect(reconcileWorldEventArchive({ [eventName]: eventDefinition }, { legacyRepair: true }))
+      .rejects.toThrow('补录回读未确认');
   });
 
   it('does not run legacy world-event backfill without an explicit migration gate', async () => {

@@ -47,13 +47,15 @@
   const { reconcileWorldEventArchive, syncParticipationOutcomeStates } = await import('./era-world-events.js');
   const { needsEventRuntimeStateReset, resetLegacyEventRuntimeState } = await import('./era-runtime-state.js');
   const { buildFollowupCounterPlan, createSerialTaskQueue } = await import('./era-turn-queue.js');
+  const { captureTaskGuard, runGuardedTask } = await import('./era-task-context.js');
+  const { readTurnTarget, assertTurnTarget, snapshotCounters, eligibleCounters } = await import('./era-counter-ledger.js');
   const {
     buildRelativeEventRebasePlan,
     getManifestEventCandidateKeys,
     selectEarliestDiscoverableEventPerRegion,
     sortUnstartedEventsByTrigger,
   } = await import('./era-event-scheduler.js');
-  const { writeDirectAssign, writeDirectInsert, writeDirectUpdate, writeEraTransaction } =
+  const { writeDirectAssign, writeDirectInsert, writeDirectUpdate, writeEraTransactionResult } =
     await import('./era-write-helper.js');
   const { initializeEventNotificationBridge, notifyEvent } = await import('./era-notifications.js');
   const { readHistoryCheckoutJournal, isHistoryCheckoutJournalExpired } =
@@ -260,6 +262,7 @@
 
   // ==================== 主检查函数（批量优化版）====================
   async function checkEvents(eventDefinitions, reason = 'manual', options = {}) {
+    const context = resourceContext();
     debugGroup(`🔄 事件系统检查周期: ${reason}`);
 
     if (options.allowPendingHistoryCheckout !== true && pauseForPendingHistoryCheckout(`check:${reason}`)) {
@@ -287,7 +290,8 @@
         log(`🔒 回合写入期间变量尚未稳定，延后事件检查: ${reason}`);
         return;
       }
-      await syncParticipationOutcomeStates(eventDefinitions, variables);
+      captureTaskGuard()();
+      await syncParticipationOutcomeStates(eventDefinitions, variables, options);
 
       // 仅实际分支事件可留有失败待重试的预备快照。
       const pendingSettlementEvents = Object.keys(variables?.stat_data?.前端变量?.事件结算进度 || {})
@@ -411,7 +415,25 @@
         ]),
       ];
       if (definitionsToHydrate.length > 0 && eventManifest) {
-        Object.assign(eventDefinitions, await loadEventDefinitions(definitionsToHydrate));
+        try {
+          const loaded = await loadEventDefinitions(definitionsToHydrate);
+          if (!isCurrentResourceContext(context)) throw new Error('事件分片加载期间聊天已切换');
+          Object.assign(eventDefinitions, loaded);
+        } catch (error) {
+          // 仅预热失败分片。严格结算由原调用方处理失败，不能在点击通知时重放整个回合。
+          const reload = async () => {
+            try {
+              await loadEventDefinitions(definitionsToHydrate);
+              if (isCurrentResourceContext(context) && !options.requireConfirmedSettlement) {
+                scheduleCheckEvents('resource-reloaded');
+              }
+            } catch (retryError) {
+              offerResourceRetry(context, retryError, reload);
+            }
+          };
+          offerResourceRetry(context, error, reload);
+          throw error;
+        }
       }
 
       if (eventsToExpire.length > 0) {
@@ -535,7 +557,7 @@
 
       // ⚠️ 重新读取变量，因为事件状态可能已改变
       log('🔄 重新读取变量以获取最新的事件状态...');
-      await cleanupInvalidParticipationEntries(reason);
+      await cleanupInvalidParticipationEntries(reason, options);
       // 清理可能会删除伪参与条目，必须回读后再判断是否已经参与；否则本轮会被旧快照阻塞。
       const updatedVariables = await getVariables({ type: 'chat' });
       const 最新进行中事件 = updatedVariables?.stat_data?.事件系统?.进行中事件 || {};
@@ -625,6 +647,7 @@
         eventDefinitions,
         updatedVariables,
         最新参与事件,
+        options,
       );
 
     } catch (error) {
@@ -643,6 +666,7 @@
     eventDefinitions,
     updatedVariables,
     最新参与事件,
+    options,
   ) {
     debugGroup('📍 检查玩家位置触发');
     const playerLocation = normalizeLocationPath(updatedVariables.stat_data.user数据?.所在位置);
@@ -700,7 +724,11 @@
     }
 
     if (eventsToJoin.length > 0) {
-      await playerJoinsEvents(eventsToJoin, eventDefinitions);
+      if (options.requireConfirmedSettlement) {
+        await playerJoinsEvents(eventsToJoin, eventDefinitions, options);
+      } else {
+        await playerJoinsEvents(eventsToJoin, eventDefinitions);
+      }
     }
 
     // 循环结束后刷新本地传闻与前端只读的全域预告；两者语义和提示词可见性保持分离。
@@ -731,12 +759,12 @@
   }
 
   // ==================== 处理后续事件线索计数器 ====================
-  async function processFollowupCounters({ decrementCounters = true, reason = 'manual', eligibleCounterKeys, requireConfirmedSettlement = false } = {}) {
+  async function processFollowupCounters({ decrementCounters = true, reason = 'manual', turn, requireConfirmedSettlement = false } = {}) {
     debugGroup('🔢 处理后续事件线索计数器');
 
     try {
-      await cleanupFollowupCluesForActiveParticipation(eventDefinitions, reason);
-      await cleanupFrontendEventClueArchiveByState(reason);
+      await cleanupFollowupCluesForActiveParticipation(eventDefinitions, reason, { requireConfirmedSettlement });
+      await cleanupFrontendEventClueArchiveByState(reason, { requireConfirmedSettlement });
 
       if (!decrementCounters) {
         debugGroupEnd();
@@ -744,14 +772,22 @@
       }
 
       const currentVars = await getVariables({ type: 'chat' });
+      captureTaskGuard()();
       const followupCounters = currentVars?.stat_data?.后续事件线索计数 || {};
+
+      if (turn.expected) {
+        // 先前提交的回执可能丢失。只能核对相同目标，不能用当前数值再算一次减一。
+        if (!turn.expected(currentVars.stat_data)) throw new Error('上次线索扣减尚未确认，暂停重发');
+        return;
+      }
 
       if (Object.keys(followupCounters).length === 0) {
         debugGroupEnd();
         return;
       }
 
-      const { updates, expiredKeys, retainedKeys } = buildFollowupCounterPlan(followupCounters, eligibleCounterKeys);
+      const eligible = eligibleCounters(turn.start, counterReceipts.get(turn.messageId), currentVars, turn.messageId);
+      const { updates, expiredKeys, retainedKeys } = buildFollowupCounterPlan(followupCounters, eligible);
       retainedKeys.forEach(key => log(`计数器 ${key} 为本轮新建，保持 ${followupCounters[key]}`));
 
       const counterOperations = [];
@@ -771,8 +807,20 @@
         });
       }
       if (counterOperations.length > 0) {
-        const committed = await writeEraTransaction(counterOperations, `followup-counter-turn-${reason}`);
-        if (!committed && requireConfirmedSettlement) throw new Error('后续线索计数事务未确认');
+        turn.expected = stat => !!stat &&
+          Object.entries(updates).every(([key, value]) => stat.后续事件线索计数?.[key] === value) &&
+          expiredKeys.every(key => stat.后续事件线索计数?.[key] === undefined && stat.后续事件线索?.[key] === undefined);
+        const result = await writeEraTransactionResult(counterOperations, `followup-counter-turn-${reason}`);
+        captureTaskGuard()();
+        if (result.status === 'failed') {
+          // 只有确认未执行时，下次完成请求才允许按原资格重新提交。
+          turn.expected = null;
+          throw new Error('后续线索计数事务明确未执行');
+        }
+        const verified = await getVariables({ type: 'chat' });
+        if (!['confirmed', 'no-change'].includes(result.status) || !turn.expected(verified?.stat_data)) {
+          throw new Error('后续线索计数事务未确认');
+        }
         logSuccess(`✅ 后续线索事务完成：更新 ${Object.keys(updates).length} 个，删除 ${expiredKeys.length} 个`);
       }
     } catch (error) {
@@ -794,24 +842,68 @@
   let activeTurnBarrier = null;
   let pendingTurnEventCheck = false;
   let pendingTurnEventCheckReason = null;
-  const completedTurnRoundIds = new Set();
+  const turnResults = new Map();
+  const counterReceipts = new Map();
   const abortedTurnRoundIds = new Set();
   let lastSuccessfulInitializationAt = 0;
-  // 线索倒计时按 messageId 去重：同一助手楼层（含 regenerate 产生的同 messageId 新 swipe）
-  // 只扣一次，避免重复扣减。切换聊天时重置。
-  let lastCountedMessageId = null;
-  let pendingTurnCounterKeys = null;
+  let pendingCounters = null;
   let historyCheckoutResumeTimer = null;
   let pendingHistoryCheckoutReason = null;
+  let resourceEpoch = 0;
+  let pendingChatInitialization = false;
+  let failedStartup = null;
+
+  function resourceContext() {
+    return { epoch: resourceEpoch, chatId: SillyTavern.getCurrentChatId?.() };
+  }
+
+  function isCurrentResourceContext(context) {
+    return context.epoch === resourceEpoch && context.chatId === SillyTavern.getCurrentChatId?.();
+  }
+
+  function offerResourceRetry(context, error, retry) {
+    if (!isCurrentResourceContext(context)) return;
+    logError('事件资源加载失败', error);
+    let used = false;
+    globalThis.toastr?.error?.('事件资源加载失败，点击此提示重新加载资源。', '武侠事件', {
+      timeOut: 0,
+      extendedTimeOut: 0,
+      closeButton: true,
+      onclick: async () => {
+        if (used || !isCurrentResourceContext(context)) return;
+        used = true;
+        try {
+          await retry();
+        } catch (retryError) {
+          logError('事件资源恢复失败', retryError);
+        }
+      },
+    });
+  }
 
   const enqueueSerialTask = createSerialTaskQueue(error => {
     logError('串行事件任务失败', error);
   });
 
-  function enqueueEventWork(reason, work) {
+  function enqueueEventWork(reason, work, strict = false, assertTarget = null) {
+    const context = resourceContext();
+    const checkoutId = getPendingHistoryCheckoutJournal()?.transactionId;
+    const isCurrent = () => isCurrentResourceContext(context) &&
+      checkoutId === getPendingHistoryCheckoutJournal()?.transactionId;
+    const guard = () => {
+      assertTarget?.();
+      if (!isCurrent()) {
+        throw new Error('聊天、分支或检出事务已切换，拒绝执行旧事件任务');
+      }
+    };
     return enqueueSerialTask(async () => {
       log(`🧵 开始串行事件任务: ${reason}`);
-      return work();
+      try {
+        return await runGuardedTask(guard, work);
+      } catch (error) {
+        if (!strict && !isCurrent()) return false;
+        throw error;
+      }
     });
   }
 
@@ -866,15 +958,19 @@
   }
 
   async function runNonRootStableCheck(reason, { initializeFirst = false } = {}) {
+    const context = resourceContext();
     const beforeCheckVariables = await getVariables({ type: 'chat' });
+    if (!isCurrentResourceContext(context)) return false;
     const beforeCheckState = serializeHistoryEventState(beforeCheckVariables);
     if (initializeFirst) {
       const initialized = await initialize();
       if (!initialized) return false;
     }
 
-    await enqueueEventWork(`${reason}-stable-check`, () => runScheduledCheck(reason));
+    await enqueueEventWork(`${reason}-stable-check`, () =>
+      isCurrentResourceContext(context) && runScheduledCheck(reason));
     const afterCheckVariables = await getVariables({ type: 'chat' });
+    if (!isCurrentResourceContext(context)) return false;
     if (beforeCheckState !== serializeHistoryEventState(afterCheckVariables)) {
       await eventEmit('wuxia:history-event-state-stable', {
         chatId: SillyTavern.getCurrentChatId?.() || '',
@@ -909,66 +1005,96 @@
     return !detail.chatId || !activeTurnBarrier.chatId || detail.chatId === activeTurnBarrier.chatId;
   }
 
-  async function runScheduledCheck(reason, options = {}) {
-    if (options.allowPendingHistoryCheckout !== true && pauseForPendingHistoryCheckout(`scheduled:${reason}`)) {
-      return;
-    }
+  // 计时器只负责唤醒。检查请求在串行任务实际接管前始终可见。
+  let checkSequence = 0;
+  let pendingCleanup = false;
+  let settlingRound = null;
 
+  function cancelWakeup() {
+    ++checkSequence;
+    if (checkEventsTimer !== null) clearTimeout(checkEventsTimer);
+    checkEventsTimer = null;
+  }
+
+  function assertSettlementReady(budget) {
+    captureTaskGuard()();
+    if (activeTurnBarrier || getPendingHistoryCheckoutJournal() || Date.now() >= budget.deadline) {
+      throw new Error('回合已切换、检出中或结算超时，禁止封存');
+    }
+  }
+
+  async function runScheduledCheck(reason, options = {}) {
+    const strict = options.requireConfirmedSettlement;
+    const budget = options.budget ?? { passes: 0, deadline: Date.now() + 40000 };
+    if (strict) assertSettlementReady(budget);
+    if (!options.allowPendingHistoryCheckout && pauseForPendingHistoryCheckout(`scheduled:${reason}`)) return;
     if (activeTurnBarrier) {
       markPendingTurnEventCheck(reason);
-      log(`🔒 回合 ${activeTurnBarrier.roundId} 尚未提交，合并事件检查: ${reason}`);
       return;
     }
-
     if (isCheckingEvents) {
+      if (strict) throw new Error('另一事件检查尚未结束');
       pendingCheckReason = reason;
-      log(`🔁 事件检查正在进行，合并请求: ${reason}`);
       return;
     }
 
     isCheckingEvents = true;
-    let currentReason = reason;
     try {
+      let next = reason;
       do {
+        captureTaskGuard()();
+        if (strict) assertSettlementReady(budget);
         if (activeTurnBarrier) {
-          markPendingTurnEventCheck(currentReason);
+          markPendingTurnEventCheck(next);
           return;
         }
+        if (++budget.passes > 8 || Date.now() >= budget.deadline) {
+          throw new Error('事件尾随检查未稳定，禁止封存本回合历史节点');
+        }
+        cancelWakeup();
+        const cleanup = pendingCleanup;
+        pendingCleanup = false;
         pendingCheckReason = null;
-        await checkEvents(eventDefinitions, currentReason, options);
-        currentReason = pendingCheckReason;
-      } while (currentReason);
+        if (cleanup) {
+          await processFollowupCounters({
+            decrementCounters: false, reason: 'era-write-done', requireConfirmedSettlement: strict,
+          });
+        }
+        if (next) await checkEvents(eventDefinitions, next, options);
+        captureTaskGuard()();
+        next = pendingCheckReason;
+      } while (next || pendingCleanup);
     } finally {
       isCheckingEvents = false;
     }
   }
 
-  function scheduleCheckEvents(reason) {
-    if (pauseForPendingHistoryCheckout(`schedule:${reason}`)) {
-      return;
-    }
-
+  function scheduleCheckEvents(reason, cleanupOnly = false) {
+    if (pauseForPendingHistoryCheckout(`schedule:${reason}`)) return;
     if (activeTurnBarrier) {
       markPendingTurnEventCheck(reason);
-      log(`🔒 回合 ${activeTurnBarrier.roundId} 尚未提交，仅记录待检查请求: ${reason}`);
       return;
     }
-
-    pendingCheckReason = reason;
-    if (checkEventsTimer) {
-      log(`🧩 已有待执行事件检查，合并请求: ${reason}`);
-      return;
-    }
-
+    if (!cleanupOnly) pendingCheckReason = reason;
+    if (checkEventsTimer !== null || isCheckingEvents || settlingRound) return;
+    const ticket = ++checkSequence;
     checkEventsTimer = setTimeout(() => {
       checkEventsTimer = null;
-      const reasonToRun = pendingCheckReason || reason;
-      pendingCheckReason = null;
-      void enqueueEventWork(`check:${reasonToRun}`, () => runScheduledCheck(reasonToRun));
+      void enqueueEventWork(`check:${reason}`, () => {
+        if (ticket !== checkSequence || settlingRound) return;
+        return runScheduledCheck(pendingCheckReason);
+      }).catch(error => logError('后台事件检查失败', error));
     }, 100);
   }
 
-  async function initialize(options = {}) {
+  function initialize(options = {}) {
+    // 检出已持有串行任务，不能等待排在自己后面的初始化。
+    if (options.allowPendingHistoryCheckout) return initializeInQueue(options);
+    return enqueueEventWork('initialize', () => initializeInQueue(options));
+  }
+
+  async function initializeInQueue(options) {
+    const context = resourceContext();
     const rootBootstrap = options.rootBootstrap === true;
     if (options.allowPendingHistoryCheckout !== true && pauseForPendingHistoryCheckout('initialize')) {
       return false;
@@ -1017,23 +1143,42 @@
         preCheckVars = await getVariables({ type: 'chat' });
       }
 
-      const manifest = isGeneratedProviderDebugMode() ? null : await loadEventManifest();
-      const statForCheckpoint = preCheckVars.stat_data;
-      const eventSystemForCheckpoint = statForCheckpoint.事件系统 || {};
-      const canApplyOpeningCheckpoint =
-        rootBootstrap &&
-        !!manifest &&
-        EVENT_SYSTEM_BUCKETS.every(key => isEmptyObject(eventSystemForCheckpoint[key])) &&
-        isEmptyObject(statForCheckpoint.参与事件 || {}) &&
-        isEmptyObject(statForCheckpoint.世界事件 || {}) &&
-        isEmptyObject(statForCheckpoint.前端变量?.事件结算进度 || {}) &&
-        // 模板结构键不属于已登场人物，不能因此跳过历史检查点。
-        !Object.keys(statForCheckpoint.角色数据 || {}).some(key => key.charCodeAt(0) !== 36);
-      const checkpoint = canApplyOpeningCheckpoint
-        ? await loadEventCheckpointAtOrBefore(statForCheckpoint.世界信息.时间)
-        : null;
+      let manifest, checkpoint, definitions, canApplyOpeningCheckpoint;
+      try {
+        manifest = isGeneratedProviderDebugMode() ? null : await loadEventManifest();
+        if (!isCurrentResourceContext(context)) return false;
+        const statForCheckpoint = preCheckVars.stat_data;
+        const eventSystemForCheckpoint = statForCheckpoint.事件系统 || {};
+        canApplyOpeningCheckpoint =
+          rootBootstrap &&
+          !!manifest &&
+          EVENT_SYSTEM_BUCKETS.every(key => isEmptyObject(eventSystemForCheckpoint[key])) &&
+          isEmptyObject(statForCheckpoint.参与事件 || {}) &&
+          isEmptyObject(statForCheckpoint.世界事件 || {}) &&
+          isEmptyObject(statForCheckpoint.前端变量?.事件结算进度 || {}) &&
+          // 模板结构键不属于已登场人物，不能因此跳过历史检查点。
+          !Object.keys(statForCheckpoint.角色数据 || {}).some(key => key.charCodeAt(0) !== 36);
+        checkpoint = canApplyOpeningCheckpoint
+          ? await loadEventCheckpointAtOrBefore(statForCheckpoint.世界信息.时间)
+          : null;
+        if (!isCurrentResourceContext(context)) return false;
+        definitions = await loadStartupEventDefinitions(preCheckVars.stat_data, manifest, checkpoint);
+      } catch (error) {
+        if (!isCurrentResourceContext(context)) return false;
+        if (!options.allowPendingHistoryCheckout) {
+          failedStartup = context;
+          offerResourceRetry(context, error, async () => {
+            if (failedStartup !== context) return;
+            if (rootBootstrap) await initialize({ rootBootstrap: true });
+            else await runNonRootStableCheck('resource-reloaded', { initializeFirst: true });
+          });
+        }
+        throw error;
+      }
+      if (!isCurrentResourceContext(context)) return false;
+      failedStartup = null;
       eventManifest = manifest;
-      eventDefinitions = await loadStartupEventDefinitions(preCheckVars.stat_data, manifest, checkpoint);
+      eventDefinitions = definitions;
       await initializeEventList(eventDefinitions, {
         checkpoint,
         applyCheckpoint: canApplyOpeningCheckpoint,
@@ -1075,6 +1220,7 @@
       } else {
         log('🌿 已有聊天初始化仅刷新 schema 与调度缓存，跳过历史事件追补');
       }
+      if (!isCurrentResourceContext(context)) return false;
       isInitialized = true;
       lastSuccessfulInitializationAt = Date.now();
       log('🏁 初始化流程结束，事件监听器已激活');
@@ -1086,7 +1232,11 @@
       return false;
     } finally {
       isInitializing = false;
-      if (pendingFrontendInitialization && !frontendInitializationScheduled) {
+      if (pendingChatInitialization) {
+        pendingChatInitialization = false;
+        void runNonRootStableCheck('chat-changed', { initializeFirst: true })
+          .catch(error => logError('切换聊天后恢复初始化失败', error));
+      } else if (pendingFrontendInitialization && !frontendInitializationScheduled) {
         const pending = pendingFrontendInitialization;
         pendingFrontendInitialization = null;
         scheduleFrontendInitialization(pending.reason, pending.signal);
@@ -1139,6 +1289,15 @@
     });
   }
 
+  // 在首次资源请求前订阅，防止旧聊天的响应覆盖新聊天（包括 A → B → A）。
+  eventOn(tavern_events.CHAT_CHANGED, onResourceChatChanged);
+  eventOn(tavern_events.MESSAGE_SWIPED, () => {
+    // 重生成可能在本轮屏障内切换 swipe；保留本轮开始时冻结的线索资格。
+    invalidateBranchWork();
+    if (isInitializing) pendingChatInitialization = true;
+    else if (!activeTurnBarrier && isInitialized) scheduleCheckEvents('message-swiped');
+  });
+
   // 必须在首次异步 initialize() 前订阅，避免漏掉创建新游戏信号。
   eventOn('GameInitialized', signal => {
     scheduleFrontendInitialization('GameInitialized-event', signal);
@@ -1166,25 +1325,41 @@
   }
 
   // ==================== 事件监听器 ====================
-  eventOn(tavern_events.CHAT_CHANGED, async () => {
-    log('💬 检测到聊天切换，重新初始化');
-    activeTurnBarrier = null;
+  function invalidateBranchWork() {
+    resourceEpoch++;
+    cancelWakeup();
+    pendingCleanup = false;
+    settlingRound = null;
+    for (const id of turnResults.keys()) abortedTurnRoundIds.add(id);
+    while (abortedTurnRoundIds.size > 64) abortedTurnRoundIds.delete(abortedTurnRoundIds.values().next().value);
+    turnResults.clear();
+    if (!activeTurnBarrier) pendingCounters = null;
+    failedStartup = null;
+    pendingFrontendInitialization = null;
     clearPendingTurnEventCheck();
     pendingCheckReason = null;
-    if (checkEventsTimer) {
-      clearTimeout(checkEventsTimer);
-      checkEventsTimer = null;
-    }
+    clearTimeout(historyCheckoutResumeTimer);
+    historyCheckoutResumeTimer = null;
+    pendingHistoryCheckoutReason = null;
+  }
+
+  async function onResourceChatChanged() {
+    if (activeTurnBarrier) abortedTurnRoundIds.add(activeTurnBarrier.roundId);
+    invalidateBranchWork();
+    log('💬 检测到聊天切换，重新初始化');
+    activeTurnBarrier = null;
     isInitialized = false;
-    lastCountedMessageId = null;
-    completedTurnRoundIds.clear();
-    abortedTurnRoundIds.clear();
-    pendingTurnCounterKeys = null;
+    counterReceipts.clear();
+    pendingCounters = null;
     if (pauseForPendingHistoryCheckout('chat-changed-history-checkout')) {
       return;
     }
+    if (isInitializing) {
+      pendingChatInitialization = true;
+      return;
+    }
     await runNonRootStableCheck('chat-changed', { initializeFirst: true });
-  });
+  }
 
   eventOn('wuxia:history-checkout-prepare-verification', async detail => {
     const journal = getPendingHistoryCheckoutJournal();
@@ -1199,6 +1374,10 @@
       throw new Error(`历史检出校验准备失败：事务不匹配 (${detail.transactionId} != ${journal.transactionId})`);
     }
 
+    if (activeTurnBarrier) abortedTurnRoundIds.add(activeTurnBarrier.roundId);
+    activeTurnBarrier = null;
+    invalidateBranchWork();
+    counterReceipts.clear();
     await enqueueEventWork(`history-checkout-prepare-verification:${journal.transactionId}`, async () => {
       const initialized = await initialize({
         rootBootstrap: false,
@@ -1210,7 +1389,7 @@
       await runScheduledCheck('history-checkout-prepare-verification', {
         allowPendingHistoryCheckout: true,
       });
-    });
+    }, true);
   });
 
   eventOn('wuxia:turn-lifecycle', detail => {
@@ -1219,6 +1398,7 @@
     if (!roundId) return;
 
     if (phase === 'start') {
+      if (abortedTurnRoundIds.has(roundId) || turnResults.has(roundId)) return;
       if (activeTurnBarrier?.roundId === roundId) {
         return;
       }
@@ -1240,9 +1420,9 @@
       // 在 User 楼层创建前冻结已有线索；同楼事件结算新建的线索不在本轮扣减。
       try {
         const startVariables = getVariables({ type: 'chat' });
-        pendingTurnCounterKeys = new Set(Object.keys(startVariables?.stat_data?.后续事件线索计数 || {}));
+        pendingCounters = snapshotCounters(startVariables, readTurnTarget());
       } catch (error) {
-        pendingTurnCounterKeys = new Set();
+        pendingCounters = null;
         logWarning('回合开始读取线索计数失败，本轮保守跳过线索扣减', error);
       }
       if (checkEventsTimer || pendingCheckReason) {
@@ -1257,13 +1437,13 @@
       const abortedRoundId = activeTurnBarrier.roundId;
       activeTurnBarrier = null;
       abortedTurnRoundIds.add(abortedRoundId);
-      while (abortedTurnRoundIds.size > 32) {
+      while (abortedTurnRoundIds.size > 64) {
         const oldestRoundId = abortedTurnRoundIds.values().next().value;
         if (oldestRoundId === undefined) break;
         abortedTurnRoundIds.delete(oldestRoundId);
       }
       const deferredCheck = clearPendingTurnEventCheck();
-      pendingTurnCounterKeys = null;
+      pendingCounters = null;
       logWarning(`🔓 回合 ${abortedRoundId} 未发送完成提交，已解除屏障并保留事件等待后续稳定检查`);
       // 即使变量阶段失败，上一条已落库的世界时间也可能恰好抵达事件边界。
       // 屏障解除后仍须复检并结算到点事件，不能让“23:00 已到、事件仍进行中”永久卡住后续回合。
@@ -1276,19 +1456,21 @@
   // MESSAGE_SENT 仅兼容无回合屏障的路径；不得覆盖 lifecycle.start 的权威快照。
   // 扣减仍只在 wuxia:turn-completed 后进行，失败/取消不扣减。
   eventOn(tavern_events.MESSAGE_SENT, async () => {
+    const context = resourceContext();
     log('📨 检测到消息发送，触发事件检查');
-    if (!activeTurnBarrier && pendingTurnCounterKeys === null) {
+    if (!activeTurnBarrier && pendingCounters === null) {
       try {
         const turnStartVariables = await getVariables({ type: 'chat' });
+        if (!isCurrentResourceContext(context)) return;
         // await 期间可能已经启动正式回合，不能用迟到结果覆盖。
-        if (!activeTurnBarrier && pendingTurnCounterKeys === null) {
-          pendingTurnCounterKeys = new Set(Object.keys(turnStartVariables?.stat_data?.后续事件线索计数 || {}));
+        if (!activeTurnBarrier && pendingCounters === null) {
+          pendingCounters = snapshotCounters(turnStartVariables, readTurnTarget());
         }
       } catch (error) {
         logWarning('MESSAGE_SENT 读取线索计数失败，结算时保守跳过扣减', error);
       }
     }
-    scheduleCheckEvents('message-sent');
+    if (isCurrentResourceContext(context)) scheduleCheckEvents('message-sent');
   });
 
   // 武侠前端在回合成功完成（助手消息已生成 + 必要 ERA 写入已确认 + 未取消/报错）后发出此事件。
@@ -1308,83 +1490,81 @@
       logWarning(`忽略非当前聊天的回合完成信号: roundId=${roundId}, chatId=${chatId}, current=${currentChatId}`);
       return;
     }
-    if (completedTurnRoundIds.has(roundId)) {
-      log(`🔁 回合已完成过 (roundId=${roundId})，跳过重复完成信号`);
-      return;
+    const context = resourceContext();
+    const respond = async (status, error) => {
+      if (!isCurrentResourceContext(context)) return;
+      await eventEmit('wuxia:turn-events-settled', {
+        messageId, chatId, roundId, status, ...(error ? { error } : {}),
+      });
+    };
+    if ((activeTurnBarrier && !isMatchingTurnBarrier({ roundId, chatId })) || abortedTurnRoundIds.has(roundId)) {
+      return respond('failed', '回合已取消或当前屏障不匹配');
     }
-    if (activeTurnBarrier && !isMatchingTurnBarrier({ roundId, chatId })) {
-      logWarning(`忽略与当前屏障不匹配的回合完成信号: ${roundId}`);
-      return;
+    let turn = turnResults.get(roundId);
+    if (turn && turn.messageId !== messageId) return respond('failed', '回合楼层不匹配');
+    if (settlingRound && settlingRound !== turn) return respond('failed', '上一回合仍在结算');
+    if (!turn) {
+      try {
+        turn = { messageId, start: pendingCounters, target: readTurnTarget() };
+      } catch {
+        return respond('failed', '无法读取本回合目标楼层，暂不封存');
+      }
+      turnResults.set(roundId, turn);
+      if (turnResults.size > 32) turnResults.delete(turnResults.keys().next().value);
     }
-    if (!activeTurnBarrier && abortedTurnRoundIds.has(roundId)) {
-      logWarning(`忽略已经按失败路径解除的迟到回合完成信号: ${roundId}`);
-      return;
-    }
-
+    const assertTarget = () => {
+      assertTurnTarget(turn.target, messageId);
+      if (activeTurnBarrier || getPendingHistoryCheckoutJournal()) throw new Error('结算期间回合或历史分支已切换');
+    };
     activeTurnBarrier = null;
-    abortedTurnRoundIds.delete(roundId);
-    completedTurnRoundIds.add(roundId);
-    while (completedTurnRoundIds.size > 32) {
-      const oldestRoundId = completedTurnRoundIds.values().next().value;
-      if (oldestRoundId === undefined) break;
-      completedTurnRoundIds.delete(oldestRoundId);
-    }
-    const deferredCheck = clearPendingTurnEventCheck();
-    // 没有初始快照不能把 null 当成“所有线索均可扣减”。
-    const eligibleCounterKeys = pendingTurnCounterKeys instanceof Set ? pendingTurnCounterKeys : new Set();
-    pendingTurnCounterKeys = null;
-    const shouldDecrementCounters = messageId !== lastCountedMessageId;
-    log(
-      `✅ 检测到武侠回合成功完成 (roundId=${roundId}, messageId=${messageId}, chatId=${chatId})，` +
-        `解除屏障并串行结算事件${deferredCheck.requested ? `（待检查原因: ${deferredCheck.reason}）` : ''}`,
-    );
-    try {
-      if (!isInitialized) throw new Error('事件系统尚未初始化，无法确认回合事件稳定');
-      await enqueueEventWork(`turn-completed:${messageId}`, async () => {
-        // 回合确认可能在串行队列中等待；执行前再次核对聊天身份。
-        if (String(SillyTavern?.getCurrentChatId?.() ?? '') !== chatId) {
-          throw new Error('聊天已切换，拒绝在新聊天中结算旧回合');
-        }
-        await runScheduledCheck('wuxia-turn-completed', { requireConfirmedSettlement: true });
-        if (shouldDecrementCounters) {
+    clearPendingTurnEventCheck();
+    pendingCounters = null;
+
+    // 重复请求共用同一在途结果；失败保留原资格和已完成步骤，下次从未确认处继续。
+    if (!turn.success && !turn.running) {
+      settlingRound = turn;
+      cancelWakeup();
+      const budget = { passes: 0, deadline: Date.now() + 40000 };
+      const options = { requireConfirmedSettlement: true, budget };
+      turn.running = enqueueEventWork(`turn-completed:${messageId}`, async () => {
+        if (!isInitialized) throw new Error('事件系统尚未初始化，无法确认回合事件稳定');
+        await runScheduledCheck('wuxia-turn-completed', options);
+        assertSettlementReady(budget);
+        if (!turn.counted) {
           await processFollowupCounters({
-            decrementCounters: true,
-            reason: 'wuxia-turn-completed',
-            eligibleCounterKeys,
-            requireConfirmedSettlement: true,
+            turn, reason: 'wuxia-turn-completed', requireConfirmedSettlement: true,
           });
-          lastCountedMessageId = messageId;
-        } else {
-          log(`🔁 assistant 楼层 ${messageId} 已扣减过线索，仅执行本轮事件稳定检查`);
+          assertSettlementReady(budget);
+          const vars = await getVariables({ type: 'chat' });
+          assertSettlementReady(budget);
+          turn.counted = true;
+          turn.target = readTurnTarget();
+          counterReceipts.set(messageId, snapshotCounters(vars, turn.target ?? { messageId }));
+          if (counterReceipts.size > 32) counterReceipts.delete(counterReceipts.keys().next().value);
         }
-        // 本轮 ERA 写入可能通过 writeDone 排了 100ms 的尾随检查。
-        // 在同一串行任务内消化它们，不能抢先回复“已稳定”，也不能靠固定延迟。
-        for (let pass = 0; pass < 8 && (checkEventsTimer || pendingCheckReason); pass++) {
-          if (checkEventsTimer) {
-            clearTimeout(checkEventsTimer);
-            checkEventsTimer = null;
-          }
-          const followupReason = pendingCheckReason || 'turn-write-done';
-          pendingCheckReason = null;
-          await runScheduledCheck(`turn-settlement-drain:${followupReason}`, {
-            requireConfirmedSettlement: true,
-          });
+        while (pendingCheckReason || pendingCleanup) {
+          await runScheduledCheck(pendingCheckReason, options);
         }
-        if (checkEventsTimer || pendingCheckReason) {
+        assertSettlementReady(budget);
+      }, true, assertTarget).then(() => {
+        assertTarget();
+        if (pendingCheckReason || pendingCleanup || Date.now() >= budget.deadline) {
           throw new Error('事件尾随检查未稳定，禁止封存本回合历史节点');
         }
-      });
-      // 显式确认须晚于本轮事件串行队列及 ERA 结算回读；不能用事件派发返回代替。
-      await eventEmit('wuxia:turn-events-settled', {
-        messageId, chatId, roundId, status: 'success',
-      });
-    } catch (error) {
-      logError('回合事件处理未稳定，禁止前端封存该楼历史节点', error);
-      await eventEmit('wuxia:turn-events-settled', {
-        messageId, chatId, roundId, status: 'failed',
-        error: error instanceof Error ? error.message : String(error),
+        turn.success = true;
+      }).finally(() => {
+        turn.running = null;
+        if (settlingRound === turn) settlingRound = null;
       });
     }
+    try {
+      await turn.running;
+      assertTarget();
+    } catch (error) {
+      logError('回合事件处理未稳定，禁止前端封存该楼历史节点', error);
+      return respond('failed', error instanceof Error ? error.message : String(error));
+    }
+    return respond('success');
   });
 
   eventOn('era:writeDone', async detail => {
@@ -1394,6 +1574,8 @@
     }
 
     if (!isInitialized) {
+      // 等待显式恢复，普通 writeDone 不得把失败的新开局降级为无检查点初始化。
+      if (failedStartup) return;
       log('📝 检测到ERA变量更新，系统尚未初始化，尝试初始化...');
       const success = await initialize();
       if (success) {
@@ -1425,7 +1607,8 @@
       return;
     }
 
-    await processFollowupCounters({ decrementCounters: false, reason: 'era-write-done' });
+    // 监听器只登记请求。ERA 可能正等待监听器返回，不能在这里排队后反向等待它。
+    pendingCleanup = true;
 
     const eventRelevantApiWritePaths = getEventRelevantApiWritePaths(detail);
 
@@ -1441,7 +1624,8 @@
       return;
     }
 
-    log('📝 检测到非事件相关 API 写入，跳过事件检查');
+    scheduleCheckEvents('era-write-done-cleanup', true);
+    log('📝 检测到非事件相关 API 写入，仅安排线索清理');
   });
 
   if (isDebugEnabled()) {

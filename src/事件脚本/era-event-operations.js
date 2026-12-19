@@ -42,6 +42,7 @@ import {
 import { writeDirectChatTransaction } from '../shared/directVariableWrite';
 import { isWorldEventRecord } from '../shared/worldEventContext';
 import { notifyEvent } from './era-notifications.js';
+import { captureTaskGuard } from './era-task-context.js';
 import { sortUnstartedEventsByTrigger } from './era-event-scheduler.js';
 import {
   getSingleConditionTimeAnchor,
@@ -407,6 +408,7 @@ function mergeEventActionDelta(mergedDiff, actionKey, delta, eventName, statData
 
 // ==================== 开局事件状态单事务初始化 ====================
 export async function initializeEventList(eventDefinitions, options = {}) {
+  const assertContext = captureTaskGuard();
   const eventNames = Object.keys(eventDefinitions || {});
   if (eventNames.length === 0) {
     return { initialized: true, added: 0, committed: false };
@@ -547,10 +549,12 @@ export async function initializeEventList(eventDefinitions, options = {}) {
       return variables;
     },
     'initialize-opening-event-state',
-    { operation: 'replace', refreshHint: 'character-data' },
+    { operation: 'replace', refreshHint: 'character-data', assertContext },
   );
 
+  assertContext();
   const verifiedVariables = await getVariables({ type: 'chat' });
+  assertContext();
   const verifiedSystem = verifiedVariables?.stat_data?.事件系统 || {};
   const persisted = result.eventNames.every(
     eventName =>
@@ -646,7 +650,7 @@ export function buildEventStartParticipantOperations(eventNames, eventDefinition
   return operations;
 }
 
-async function notifyPlayerEnteredEvents(eventNames) {
+async function notifyPlayerEnteredEvents(eventNames, assertCurrentTask) {
   if (eventNames.length === 0) return;
   // 事务回读确认后先提示前端立即刷新真实事件投影，再展示入场通知。
   // 展示事件的监听失败不能反过来使已经提交的事件事务失败。
@@ -655,6 +659,7 @@ async function notifyPlayerEnteredEvents(eventNames) {
   } catch (error) {
     logWarning('参与已确认，但前端即时刷新信号未送达，等待正常写入完成事件兜底:', error);
   }
+  assertCurrentTask();
   notifyEvent({
     kind: 'player-entered-event',
     level: 'warning',
@@ -668,6 +673,7 @@ async function notifyPlayerEnteredEvents(eventNames) {
 // ==================== 批量开始事件 ====================
 export async function batchStartEvents(eventNames, eventDefinitions, options = {}) {
   if (eventNames.length === 0) return;
+  const assertCurrentTask = captureTaskGuard();
 
   debugGroup(`▶️ 批量开始事件 (${eventNames.length}个)`);
 
@@ -790,6 +796,7 @@ export async function batchStartEvents(eventNames, eventDefinitions, options = {
     }
     logSuccess(`批量开始了 ${eventNames.length} 个事件:`, eventNames);
 
+    assertCurrentTask();
     // 显示通知（限制数量避免刷屏）
     if (eventNames.length <= 5) {
       eventNames.forEach(name => {
@@ -811,7 +818,7 @@ export async function batchStartEvents(eventNames, eventDefinitions, options = {
       });
     }
     // 开始与参与都是已确认状态，两个通知此时都不能抢跑。
-    await notifyPlayerEnteredEvents(joiningNames);
+    await notifyPlayerEnteredEvents(joiningNames, assertCurrentTask);
     return true;
   } catch (error) {
     logError(`批量开始事件失败`, error);
@@ -843,6 +850,7 @@ export async function batchExpireEvents(eventNames, eventDefinitions) {
 // ==================== 批量完成登场事件（从未发生直接到已完成）====================
 export async function batchCompleteDebutEvents(eventNames, eventDefinitions) {
   if (eventNames.length === 0) return true;
+  const assertCurrentTask = captureTaskGuard();
 
   debugGroup(`🎭 批量完成登场事件 (${eventNames.length}个)`);
 
@@ -943,6 +951,7 @@ export async function batchCompleteDebutEvents(eventNames, eventDefinitions) {
 
     logSuccess(`批量完成了 ${eventNames.length} 个登场事件:`, eventNames);
 
+    assertCurrentTask();
     // 显示通知
     if (eventNames.length <= 5) {
       eventNames.forEach(name => {
@@ -995,7 +1004,7 @@ export function buildPlayerParticipationEntry(eventName, eventData, currentTime,
   };
 }
 
-export async function cleanupInvalidParticipationEntries(reason = 'manual') {
+export async function cleanupInvalidParticipationEntries(reason = 'manual', options = {}) {
   const currentVars = await getVariables({ type: 'chat' });
   const deletePatch = buildInvalidParticipationDeletePatch(currentVars?.stat_data?.参与事件);
   if (Object.keys(deletePatch).length === 0) {
@@ -1008,13 +1017,20 @@ export async function cleanupInvalidParticipationEntries(reason = 'manual') {
   );
   if (!committed) {
     logWarning('非法参与事件清理事务未能确认提交，保留原条目等待后续稳定检查:', Object.keys(deletePatch));
+    if (options.requireConfirmedSettlement) throw new Error('非法参与事件清理未确认');
+    return 0;
+  }
+  const verified = (await getVariables({ type: 'chat' }))?.stat_data?.参与事件 || {};
+  if (Object.keys(deletePatch).some(key => Object.prototype.hasOwnProperty.call(verified, key))) {
+    if (options.requireConfirmedSettlement) throw new Error('非法参与事件清理回读不一致');
     return 0;
   }
   logWarning(`已清理 ${Object.keys(deletePatch).length} 个非法参与事件条目:`, Object.keys(deletePatch));
   return Object.keys(deletePatch).length;
 }
 
-export async function playerJoinsEvents(eventNames, eventDefinitions) {
+export async function playerJoinsEvents(eventNames, eventDefinitions, options = {}) {
+  const assertCurrentTask = captureTaskGuard();
   const uniqueEventNames = [...new Set(eventNames)].filter(eventName => eventDefinitions[eventName]);
   if (uniqueEventNames.length === 0) {
     return [];
@@ -1061,7 +1077,8 @@ export async function playerJoinsEvents(eventNames, eventDefinitions) {
     } catch (error) {
       logWarning('玩家参与已确认，但结局状态派生同步失败，将由后续检查补全:', error);
     }
-    await notifyPlayerEnteredEvents(verifiedNames);
+    assertCurrentTask();
+    await notifyPlayerEnteredEvents(verifiedNames, assertCurrentTask);
     logSuccess(`玩家已参与 ${verifiedNames.length} 个事件:`, verifiedNames);
 
     debugGroupEnd();
@@ -1069,6 +1086,7 @@ export async function playerJoinsEvents(eventNames, eventDefinitions) {
   } catch (error) {
     logError('玩家参与事件失败', error);
     debugGroupEnd();
+    if (options.requireConfirmedSettlement) throw error;
     return [];
   }
 }
@@ -1116,11 +1134,12 @@ async function prepareSettlementBranchSnapshots(eventNames, definitions, statDat
 // ==================== 批量结束事件并应用差分 ====================
 export async function batchEndEvents(eventNames, eventDefinitions, options = {}) {
   if (eventNames.length === 0) return true;
+  const assertCurrentTask = captureTaskGuard();
 
   debugGroup(`⏹️ 批量结算事件 (${eventNames.length}个)`);
 
   try {
-    await syncParticipationOutcomeStates(eventDefinitions);
+    await syncParticipationOutcomeStates(eventDefinitions, undefined, { requireConfirmedSettlement: true });
     const currentVars = await getVariables({ type: 'chat' });
     const statData = await prepareSettlementBranchSnapshots(eventNames, eventDefinitions, currentVars.stat_data);
     const 参与事件 = statData.参与事件 || {};
@@ -1322,6 +1341,7 @@ export async function batchEndEvents(eventNames, eventDefinitions, options = {})
 
     logSuccess(`批量结算完成 ${eventNames.length} 个事件（单次 ERA 事务）:`, eventNames);
     if (!options.silent) {
+      assertCurrentTask();
       if (eventNames.length <= 5) {
         eventNames.forEach(name =>
           notifyEvent({
@@ -1417,7 +1437,7 @@ export function buildFollowupPayloads(eventNames, eventDefinitions, statData = {
   return { followupPayload, followupCountPayload, frontendClueArchivePayload };
 }
 
-export async function cleanupFrontendEventClueArchiveByState(reason = 'manual') {
+export async function cleanupFrontendEventClueArchiveByState(reason = 'manual', options = {}) {
   debugGroup(`🗂️ 清理已进入终态的前端事件线索: ${reason}`);
 
   const currentVars = await getVariables({ type: 'chat' });
@@ -1443,7 +1463,7 @@ export async function cleanupFrontendEventClueArchiveByState(reason = 'manual') 
     return 0;
   }
 
-  await writeEraTransaction(
+  const committed = await writeEraTransaction(
     [
       {
         type: 'delete',
@@ -1456,12 +1476,23 @@ export async function cleanupFrontendEventClueArchiveByState(reason = 'manual') 
     ],
     `cleanup-frontend-event-clues-${reason}`,
   );
+  if (!committed) {
+    debugGroupEnd();
+    if (options.requireConfirmedSettlement) throw new Error('前端事件线索清理未确认');
+    return 0;
+  }
+  const verifiedArchive = (await getVariables({ type: 'chat' }))?.stat_data?.前端变量?.事件线索档案 || {};
+  if (keysToDelete.some(key => Object.prototype.hasOwnProperty.call(verifiedArchive, key))) {
+    debugGroupEnd();
+    if (options.requireConfirmedSettlement) throw new Error('前端事件线索清理回读不一致');
+    return 0;
+  }
   logSuccess(`✅ 已清理 ${keysToDelete.length} 条失去未来线索意义的前端事件线索`);
   debugGroupEnd();
   return keysToDelete.length;
 }
 
-export async function cleanupFollowupCluesForActiveParticipation(eventDefinitions, reason = 'manual') {
+export async function cleanupFollowupCluesForActiveParticipation(eventDefinitions, reason = 'manual', options = {}) {
   debugGroup(`🧹 清理已参与后续事件线索: ${reason}`);
 
   const currentVars = await getVariables({ type: 'chat' });
@@ -1505,7 +1536,20 @@ export async function cleanupFollowupCluesForActiveParticipation(eventDefinition
   };
 
   log('🚀 发送 era:deleteByObject 指令 (清理已参与后续事件线索):', deletePayload);
-  await writeEraTransaction([{ type: 'delete', payload: deletePayload }], `delete-active-followups-${reason}`);
+  const committed = await writeEraTransaction([{ type: 'delete', payload: deletePayload }], `delete-active-followups-${reason}`);
+  if (!committed) {
+    debugGroupEnd();
+    if (options.requireConfirmedSettlement) throw new Error('已参与后续事件线索清理未确认');
+    return 0;
+  }
+  const verifiedStat = (await getVariables({ type: 'chat' }))?.stat_data || {};
+  if ([...keysToDelete].some(key =>
+    Object.prototype.hasOwnProperty.call(verifiedStat.后续事件线索 || {}, key) ||
+    Object.prototype.hasOwnProperty.call(verifiedStat.后续事件线索计数 || {}, key))) {
+    debugGroupEnd();
+    if (options.requireConfirmedSettlement) throw new Error('已参与后续事件线索清理回读不一致');
+    return 0;
+  }
   logSuccess(`✅ 已清理 ${keysToDelete.size} 个已参与后续事件线索`);
 
   debugGroupEnd();

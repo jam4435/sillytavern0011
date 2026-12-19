@@ -15,7 +15,8 @@ const writeDirectUpdateMock = vi.fn();
 const getVariablesMock = globalThis.getVariables as ReturnType<typeof vi.fn>;
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
-vi.mock('./era-utils.js', () => ({
+vi.mock('./era-utils.js', async importOriginal => ({
+  ...await importOriginal<typeof import('./era-utils.js')>(),
   log: vi.fn(),
   logError: logErrorMock,
   logSuccess: vi.fn(),
@@ -89,12 +90,18 @@ vi.mock('./era-event-scheduler.js', () => ({
   sortUnstartedEventsByTrigger: vi.fn(value => value),
 }));
 
-vi.mock('./era-write-helper.js', () => ({
-  writeDirectAssign: writeDirectAssignMock,
-  writeDirectInsert: writeDirectInsertMock,
-  writeDirectUpdate: writeDirectUpdateMock,
-  writeEraTransaction: vi.fn(),
-}));
+vi.mock('./era-write-helper.js', () => {
+  const writeEraTransaction = vi.fn();
+  return {
+    writeDirectAssign: writeDirectAssignMock,
+    writeDirectInsert: writeDirectInsertMock,
+    writeDirectUpdate: writeDirectUpdateMock,
+    writeEraTransaction,
+    writeEraTransactionResult: vi.fn(async (...args) => ({
+      status: (await writeEraTransaction(...args)) ? 'confirmed' : 'unconfirmed',
+    })),
+  };
+});
 
 vi.mock('../shared/historyCheckoutJournal', () => ({
   readHistoryCheckoutJournal: readHistoryCheckoutJournalMock,
@@ -178,6 +185,65 @@ describe('ERA 主线初始化控制', () => {
       expect.any(Object),
       expect.objectContaining({ rootBootstrap: true, applyCheckpoint: true }),
     );
+  });
+
+  it('开局检查点失败不降级，点击重载沿用开局模式且只提交一次', async () => {
+    const variables = validVariables();
+    Object.assign(variables.stat_data.事件系统, { 已失效事件: {} });
+    getVariablesMock.mockReturnValue(variables);
+    const loader = await import('./era-event-loader.js');
+    const checkpoint = { completedRuntimeKeys: [], characterState: {} };
+    vi.mocked(loader.loadEventCheckpointAtOrBefore)
+      .mockRejectedValueOnce(new Error('checkpoint 404'))
+      .mockResolvedValueOnce(checkpoint as never);
+    // @ts-expect-error 独立模块实例
+    await import('./era-main.js?checkpoint-reload');
+    await vi.waitFor(() => expect(initializeEventListMock).toHaveBeenCalledTimes(1));
+    await eventEmit('GameInitialized', { timestamp: Date.now() + 100_000 });
+    await vi.waitFor(() => expect(toastr.error).toHaveBeenCalled());
+    await eventEmit('era:writeDone', {});
+    expect(initializeEventListMock).toHaveBeenCalledTimes(1);
+    const retry = vi.mocked(toastr.error).mock.calls.at(-1)?.[2]?.onclick;
+    expect(retry).toBeTypeOf('function');
+    await retry?.();
+    await retry?.();
+    expect(initializeEventListMock).toHaveBeenCalledTimes(2);
+    expect(initializeEventListMock).toHaveBeenLastCalledWith(
+      expect.anything(), expect.objectContaining({ checkpoint, applyCheckpoint: true, rootBootstrap: true }),
+    );
+  });
+
+  it('首次资源加载中切聊天，仅新聊天可初始化', async () => {
+    const loader = await import('./era-event-loader.js');
+    let release!: () => void;
+    vi.mocked(loader.loadEventManifest).mockImplementationOnce(() => new Promise(resolve => {
+      release = () => resolve({ events: [], contentHash: 'old' } as never);
+    })).mockResolvedValueOnce({ events: [], contentHash: 'new' } as never);
+    // @ts-expect-error 独立模块实例
+    await import('./era-main.js?manifest-chat-switch');
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    vi.mocked(SillyTavern.getCurrentChatId).mockReturnValue('new-chat');
+    await eventEmit(tavern_events.CHAT_CHANGED);
+    release();
+    await vi.waitFor(() => expect(initializeEventListMock).toHaveBeenCalledTimes(1));
+    expect(initializeEventListMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ manifestHash: 'new' }));
+  });
+
+  it('切回同名聊天后旧重载提示失效，不能再次初始化', async () => {
+    const loader = await import('./era-event-loader.js');
+    vi.mocked(loader.loadEventManifest).mockRejectedValueOnce(new Error('manifest 404'));
+    // @ts-expect-error 独立模块实例
+    await import('./era-main.js?stale-resource-toast');
+    await vi.waitFor(() => expect(toastr.error).toHaveBeenCalled());
+    const retry = vi.mocked(toastr.error).mock.calls.at(-1)?.[2]?.onclick;
+    expect(retry).toBeTypeOf('function');
+    vi.mocked(SillyTavern.getCurrentChatId).mockReturnValue('other');
+    await eventEmit(tavern_events.CHAT_CHANGED);
+    vi.mocked(SillyTavern.getCurrentChatId).mockReturnValue('test-chat');
+    await eventEmit(tavern_events.CHAT_CHANGED);
+    await retry?.();
+    expect(initializeEventListMock).toHaveBeenCalledTimes(2);
+    expect(loader.loadEventManifest).toHaveBeenCalledTimes(3);
   });
 
   it('does not overwrite existing NPCs with an opening checkpoint', async () => {
@@ -316,6 +382,8 @@ describe('ERA 主线初始化控制', () => {
   });
 
   it('历史恢复发现旧事件运行时版本时拒绝直接清空事件变量', async () => {
+    // 检出期间每 100ms 轮询一次，交给 setup 的 afterEach 清理，避免跨用例恢复初始化。
+    vi.useFakeTimers();
     needsEventRuntimeStateResetMock.mockReturnValue(true);
     readHistoryCheckoutJournalMock.mockReturnValue({
       version: 1,
@@ -337,11 +405,15 @@ describe('ERA 主线初始化控制', () => {
 
     // @ts-expect-error 测试用模块 query
     await import('./era-main.js?history-checkout-version-mismatch-test');
-    const prepareListener = eventOnMock.mock.calls
-      .filter(([name]) => name === 'wuxia:history-checkout-prepare-verification')
-      .at(-1)?.[1] as ((detail: { transactionId: string }) => Promise<void>) | undefined;
-    expect(prepareListener).toBeDefined();
-    await expect(prepareListener!({ transactionId: 'checkout-old-runtime-version' }))
+    // 模块内部的异步启动不会随 import 一起完成。
+    const prepareListener = await vi.waitFor(() => {
+      const listener = eventOnMock.mock.calls
+        .filter(([name]) => name === 'wuxia:history-checkout-prepare-verification')
+        .at(-1)?.[1];
+      expect(listener).toBeDefined();
+      return listener as (detail: { transactionId: string }) => Promise<void>;
+    });
+    await expect(prepareListener({ transactionId: 'checkout-old-runtime-version' }))
       .rejects.toThrow('禁止在历史检出期间直接清空事件状态');
     expect(resetLegacyEventRuntimeStateMock).not.toHaveBeenCalled();
     expect(initializeEventListMock).not.toHaveBeenCalled();
@@ -650,7 +722,7 @@ describe('ERA 主线初始化控制', () => {
     expect(operations.playerJoinsEvents).not.toHaveBeenCalled();
   });
 
-  it('远方事件进入提前窗口后写入前端可发现事件，但不会提前开始', async () => {
+  it('远方事件进入提前窗口后写入前端可发现事件，但不会提前开始', async ({ onTestFinished }) => {
     const eventName = '射雕第一回03-远方风波';
     const eventLocation = '大宋/临安府/牛家村';
     const variables = validVariables();
@@ -684,7 +756,18 @@ describe('ERA 主线初始化控制', () => {
     vi.mocked(loader.loadEventDefinitions).mockResolvedValue({ [eventName]: definition });
     vi.mocked(scheduler.getManifestEventCandidateKeys).mockReturnValue([eventName]);
     vi.mocked(checker.isTimeForEvent).mockReturnValue(false);
-    vi.mocked(checker.isEventDiscoverable).mockReturnValue(true);
+    const realChecker = await vi.importActual<typeof checker>('./era-event-checker.js');
+    const realScheduler = await vi.importActual<typeof scheduler>('./era-event-scheduler.js');
+    const now = variables.stat_data.世界信息.时间;
+    expect(realChecker.isEventDiscoverable(now, definition)).toBe(false);
+    now.年 = 1200; // 8 月 15 日，距事件开始还有 5 天。
+    vi.mocked(checker.isEventDiscoverable).mockImplementation(realChecker.isEventDiscoverable);
+    vi.mocked(scheduler.selectEarliestDiscoverableEventPerRegion)
+      .mockImplementation(realScheduler.selectEarliestDiscoverableEventPerRegion);
+    onTestFinished(() => {
+      vi.mocked(checker.isEventDiscoverable).mockReset();
+      vi.mocked(scheduler.selectEarliestDiscoverableEventPerRegion).mockReset();
+    });
     vi.mocked(checker.isTimeAfterEventEnd).mockReturnValue(false);
 
     // @ts-expect-error 测试用模块 query
@@ -1301,7 +1384,7 @@ describe('ERA 主线初始化控制', () => {
     expect(eventEmitMock.mock.calls.filter(([name]) => name === 'wuxia:turn-events-settled')).toHaveLength(0);
   });
 
-  it('诊断：同一 messageId 的重新生成在 ERA 回滚计数后仍会被旧去重标记跳过', async () => {
+  it('缺少 MK 账本时不凭同楼计数回升盲目补扣', async () => {
     const vars = validVariables() as ReturnType<typeof validVariables> & {
       stat_data: ReturnType<typeof validVariables>['stat_data'] & {
         后续事件线索计数: Record<string, number>; 后续事件线索: Record<string, string>;
@@ -1346,11 +1429,10 @@ describe('ERA 主线初始化控制', () => {
     await finish({ messageId: 41, roundId: 'first-41', chatId: 'test-chat' });
     expect(vars.stat_data.后续事件线索计数.事件06).toBe(2);
     expect(writer.writeEraTransaction).toHaveBeenCalledTimes(1);
-    // 仅模拟原 swipe 的 ERA 计数变更被回滚；不修改产品去重策略。
+    // 模拟计数回升，但没有旧 MK 或编辑日志作为回滚证据。
     vars.stat_data.后续事件线索计数.事件06 = 3;
     await send({});
     await finish({ messageId: 41, roundId: 'regenerated-41', chatId: 'test-chat' });
-    // 已确认的当前行为诊断，不代表正确目标值；修复需另行研究账本来源。
     expect(vars.stat_data.后续事件线索计数.事件06).toBe(3);
     expect(writer.writeEraTransaction).toHaveBeenCalledTimes(1);
   });
@@ -1427,6 +1509,158 @@ describe('ERA 主线初始化控制', () => {
     );
     expect(vars.stat_data.后续事件线索计数).toEqual({ 旧线索: 2, 新线索: 3 });
     expect(writer.writeEraTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  async function startSettlementFixture() {
+    const vars = {
+      ...validVariables(),
+      ERAMetaData: { SelectedMks: [] as string[], EditLogs: {} as Record<string, unknown[]> },
+    };
+    const counters: Record<string, number> = { 旧线索: 3 };
+    Object.assign(vars.stat_data, { 后续事件线索计数: counters });
+    getVariablesMock.mockReturnValue(vars);
+    vi.mocked(getChatMessages).mockReturnValue([]);
+    const loader = await import('./era-event-loader.js');
+    vi.mocked(loader.loadEventManifest).mockResolvedValue({ events: [] } as never);
+    const ops = await import('./era-event-operations.js');
+    vi.mocked(ops.cleanupFollowupCluesForActiveParticipation).mockReset();
+    const queue = await import('./era-turn-queue.js');
+    const actual = await vi.importActual<typeof queue>('./era-turn-queue.js');
+    vi.mocked(queue.createSerialTaskQueue).mockImplementation(actual.createSerialTaskQueue);
+    vi.mocked(queue.buildFollowupCounterPlan).mockImplementation(actual.buildFollowupCounterPlan);
+    const writer = await import('./era-write-helper.js');
+    const write = vi.mocked(writer.writeEraTransaction).mockReset().mockImplementation(async operations => {
+      Object.assign(counters, operations[0].payload.后续事件线索计数);
+      return true;
+    });
+    // @ts-expect-error 测试用模块 query
+    await import('./era-main.js?serial-settlement-fixture');
+    await vi.waitFor(() => expect(eventOnMock.mock.calls.some(([n]) => n === 'wuxia:turn-completed')).toBe(true));
+    const identity = { messageId: 7, roundId: 'round-7', chatId: 'test-chat' };
+    const start = () => eventEmit('wuxia:turn-lifecycle', { ...identity, phase: 'start' });
+    const finish = () => eventEmit('wuxia:turn-completed', identity);
+    const statuses = () => eventEmitMock.mock.calls.filter(([n]) => n === 'wuxia:turn-events-settled')
+      .map(([, detail]) => (detail as {status: string}).status);
+    return { vars, counters, ops, write, identity, start, finish, statuses };
+  }
+
+  it.each([99, 100, 101])('结算期间延迟 %i ms 的写入尾随清理先于稳定应答', async delay => {
+    const { start, finish, ops, write, counters, statuses } = await startSettlementFixture();
+    vi.useFakeTimers();
+    await start();
+    write.mockImplementationOnce(async () => {
+      counters.旧线索 = 2;
+      await eventEmit('era:writeDone', { actions: { apply: true } });
+      await vi.advanceTimersByTimeAsync(delay);
+      expect(statuses()).toEqual([]);
+      expect(ops.cleanupFollowupCluesForActiveParticipation).toHaveBeenCalledTimes(1);
+      return true;
+    });
+    await Promise.all([finish(), finish()]);
+    expect(statuses()).toEqual(['success', 'success']);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(ops.cleanupFollowupCluesForActiveParticipation).toHaveBeenCalledTimes(2);
+    await finish();
+    expect(statuses()).toEqual(['success', 'success', 'success']);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it('尾随清理失败后重试同轮不重复扣减', async () => {
+    const { start, finish, ops, write, counters, statuses } = await startSettlementFixture();
+    await start();
+    write.mockImplementationOnce(async () => {
+      counters.旧线索 = 2;
+      vi.mocked(ops.cleanupFollowupCluesForActiveParticipation).mockRejectedValueOnce(new Error('清理失败'));
+      await eventEmit('era:writeDone', {});
+      return true;
+    });
+    await finish();
+    await finish();
+    expect(statuses()).toEqual(['failed', 'success']);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it('反馈循环耗尽共同预算后明确失败', async () => {
+    const { start, finish, ops, statuses } = await startSettlementFixture();
+    await start();
+    vi.mocked(ops.cleanupFollowupCluesForActiveParticipation).mockImplementation(async () => {
+      await eventEmit('era:writeDone', {});
+      return 0;
+    });
+    await finish();
+    expect(statuses()).toEqual(['failed']);
+    expect(ops.cleanupFollowupCluesForActiveParticipation).toHaveBeenCalledTimes(8);
+  });
+
+  it('明确未执行时仅在再次收到完成请求后重试一次', async () => {
+    const { start, finish, write, counters, statuses } = await startSettlementFixture();
+    const writer = await import('./era-write-helper.js');
+    vi.mocked(writer.writeEraTransactionResult).mockResolvedValueOnce({ status: 'failed' });
+    await start();
+    await finish();
+    expect(write).not.toHaveBeenCalled();
+    await finish();
+    expect(statuses()).toEqual(['failed', 'success']);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(counters.旧线索).toBe(2);
+  });
+
+  it('回执丢失时先核对已扣减结果，不重发计数事务', async () => {
+    const { start, finish, write, counters, statuses } = await startSettlementFixture();
+    await start();
+    write.mockImplementationOnce(async () => { counters.旧线索 = 2; return false; });
+    await finish();
+    await finish();
+    expect(statuses()).toEqual(['failed', 'success']);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it('同楼原位重生成只补扣已回滚的旧线索，切回旧版不重复扣', async ({ onTestFinished }) => {
+    const { start, finish, write, vars, counters, statuses, identity } = await startSettlementFixture();
+    const meta = vars.ERAMetaData;
+    const select = (mk: string) => {
+      meta.SelectedMks[7] = mk;
+      vi.mocked(getChatMessages).mockReturnValue([{
+        message_id: 7, swipe_id: 0, message: `<era_data>{"era-message-key"="${mk}"}</era_data>`,
+      }] as never);
+    };
+    onTestFinished(() => { vi.mocked(getChatMessages).mockReturnValue([]); });
+    const debit = { op: 'update', path: '后续事件线索计数.旧线索', value_old: 3, value_new: 2 };
+    await start();
+    select('old');
+    meta.EditLogs.old = [debit];
+    await finish();
+    expect(counters.旧线索).toBe(2);
+    identity.roundId = 'regenerated';
+    await start();
+    select('new');
+    meta.EditLogs.new = [];
+    Object.assign(counters, { 旧线索: 3, 新线索: 3 });
+    await finish();
+    expect(counters).toEqual({ 旧线索: 2, 新线索: 3 });
+    meta.EditLogs.new = [debit];
+    identity.roundId = 'restored';
+    await start();
+    select('old');
+    await finish();
+    expect(statuses()).toEqual(['success', 'success', 'success']);
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it('旧任务等待期间 A→B→A，迟到结果不确认原回合', async () => {
+    const { start, finish, write, statuses } = await startSettlementFixture();
+    await start();
+    let release!: () => void;
+    write.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(true); }));
+    const done = finish();
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    vi.mocked(SillyTavern.getCurrentChatId).mockReturnValue('B');
+    const change = eventEmit(tavern_events.CHAT_CHANGED);
+    vi.mocked(SillyTavern.getCurrentChatId).mockReturnValue('test-chat');
+    const back = eventEmit(tavern_events.CHAT_CHANGED);
+    release();
+    await Promise.all([done, change, back]);
+    expect(statuses()).toEqual([]);
   });
 
 });

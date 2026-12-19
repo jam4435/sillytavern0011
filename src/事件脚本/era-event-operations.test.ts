@@ -1,8 +1,60 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as writeHelper from './era-write-helper.js';
 import {
+  cleanupFrontendEventClueArchiveByState,
+  cleanupFollowupCluesForActiveParticipation,
+  playerJoinsEvents,
   normalizeCharacterDeltaForEvent,
   resolveEventSettlementGameTime,
 } from './era-event-operations.js';
+
+describe('strict event operation confirmation', () => {
+  const eventName = '射雕第七回02-初遇黄蓉';
+  const strict = { requireConfirmedSettlement: true };
+  afterEach(() => vi.restoreAllMocks());
+
+  it('propagates a failed participation write while retaining the legacy result', async () => {
+    vi.mocked(globalThis.getVariables).mockResolvedValue({ stat_data: { 参与事件: {} } } as never);
+    vi.spyOn(writeHelper, 'writeEraTransaction').mockResolvedValue(false);
+    const definitions = { [eventName]: {} };
+    await expect(playerJoinsEvents([eventName], definitions, strict)).rejects.toThrow('未确认');
+    await expect(playerJoinsEvents([eventName], definitions)).resolves.toEqual([]);
+  });
+
+  it('accepts an already existing participation without another transaction', async () => {
+    vi.mocked(globalThis.getVariables).mockResolvedValue({ stat_data: { 参与事件: { [eventName]: { 描述: '已有', 结局: '', insert: {}, update: {}, delete: {} } } } } as never);
+    const write = vi.spyOn(writeHelper, 'writeEraTransaction');
+    await expect(playerJoinsEvents([eventName], { [eventName]: {} }, strict)).resolves.toEqual([]);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('rejects a partial participation write after an acknowledged transaction', async () => {
+    vi.mocked(globalThis.getVariables).mockResolvedValue({ stat_data: { 参与事件: {} } } as never);
+    vi.spyOn(writeHelper, 'writeEraTransaction').mockResolvedValue(true);
+    await expect(playerJoinsEvents([eventName], { [eventName]: {} }, strict)).rejects.toThrow('回读');
+  });
+
+  it('does not claim a frontend clue was deleted on false or incomplete write', async () => {
+    vi.mocked(globalThis.getVariables).mockResolvedValue({ stat_data: {
+      前端变量: { 事件线索档案: { [eventName]: {} } }, 事件系统: { 已完成事件: { [eventName]: 0 } },
+    } } as never);
+    const write = vi.spyOn(writeHelper, 'writeEraTransaction').mockResolvedValue(false);
+    await expect(cleanupFrontendEventClueArchiveByState('test', strict)).rejects.toThrow('未确认');
+    await expect(cleanupFrontendEventClueArchiveByState('test')).resolves.toBe(0);
+    write.mockResolvedValue(true);
+    await expect(cleanupFrontendEventClueArchiveByState('test', strict)).rejects.toThrow('回读');
+  });
+
+  it('rejects a failed followup cleanup before counters can be processed', async () => {
+    const source = '射雕第七回01-前情';
+    const definitions = { [source]: { 后续事件: { [eventName]: '线索' } }, [eventName]: {} };
+    vi.mocked(globalThis.getVariables).mockResolvedValue({ stat_data: {
+      参与事件: { [eventName]: {} }, 后续事件线索: { [eventName]: '线索' }, 后续事件线索计数: { [eventName]: 3 },
+    } } as never);
+    vi.spyOn(writeHelper, 'writeEraTransaction').mockResolvedValue(false);
+    await expect(cleanupFollowupCluesForActiveParticipation(definitions, 'test', strict)).rejects.toThrow('未确认');
+  });
+});
 
 describe('event biography date prefixes', () => {
   const eventName = '射雕第七回02-初遇黄蓉';

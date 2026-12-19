@@ -101,16 +101,25 @@ export function buildParticipationOutcomeSyncPlan(eventDefinitions, statData) {
   return { conclusionUpdates, statusInserts, statusUpdates };
 }
 
-export async function syncParticipationOutcomeStates(eventDefinitions, variables) {
+export async function syncParticipationOutcomeStates(eventDefinitions, variables, options = {}) {
   const currentVariables = variables || (await getVariables({ type: 'chat' }));
   const statData = currentVariables?.stat_data || {};
   const plan = buildParticipationOutcomeSyncPlan(eventDefinitions, statData);
 
   if (Object.keys(plan.conclusionUpdates).length > 0) {
-    await writeEraTransaction(
+    const committed = await writeEraTransaction(
       [{ type: 'update', payload: { 参与事件: plan.conclusionUpdates } }],
       `migrate-participation-endings-${Object.keys(plan.conclusionUpdates).length}`,
     );
+    if (!committed) {
+      if (options.requireConfirmedSettlement) throw new Error('参与事件结局迁移未确认');
+      return plan;
+    }
+    const verified = (await getVariables({ type: 'chat' }))?.stat_data?.参与事件 || {};
+    if (Object.entries(plan.conclusionUpdates).some(([key, value]) => verified[key]?.结局 !== value.结局)) {
+      if (options.requireConfirmedSettlement) throw new Error('参与事件结局迁移回读不一致');
+      return plan;
+    }
   }
   if (Object.keys(plan.statusInserts).length > 0) {
     await writeDirectInsert(
@@ -176,7 +185,8 @@ export async function ensureWorldEventsArchived(eventNames, eventDefinitions, va
     operations.push({ type: 'insert', payload: { 世界事件: patch } });
   }
   if (operations.length > 0) {
-    await writeEraTransaction(operations, `archive-world-events-${Object.keys(patch).length}`);
+    const committed = await writeEraTransaction(operations, `archive-world-events-${Object.keys(patch).length}`);
+    if (!committed) return false;
   }
 
   const verifiedVariables = await getVariables({ type: 'chat' });
@@ -191,7 +201,7 @@ export async function reconcileWorldEventArchive(eventDefinitions, options = {})
     return { archived: 0, unknown: 0, skipped: true };
   }
 
-  await syncParticipationOutcomeStates(eventDefinitions);
+  await syncParticipationOutcomeStates(eventDefinitions, undefined, { requireConfirmedSettlement: true });
 
   const variables = await getVariables({ type: 'chat' });
   const statData = variables?.stat_data || {};
@@ -229,16 +239,21 @@ export async function reconcileWorldEventArchive(eventDefinitions, options = {})
   }
 
   if (Object.keys(malformedWorldEventDeletes).length > 0) {
-    await writeDirectDelete(
+    const removed = await writeDirectDelete(
       { 世界事件: malformedWorldEventDeletes },
       `delete-malformed-legacy-world-events-${Object.keys(malformedWorldEventDeletes).length}`,
     );
+    if (!removed) throw new Error('旧档损坏世界事件清理未确认');
   }
   if (Object.keys(worldEventPatch).length > 0) {
     await writeDirectInsert(
       { 世界事件: worldEventPatch },
       `backfill-world-events-${Object.keys(worldEventPatch).length}`,
     );
+    const verified = (await getVariables({ type: 'chat' }))?.stat_data?.世界事件;
+    if (!Object.keys(worldEventPatch).every(key => isWorldEventRecord(verified?.[key]))) {
+      throw new Error('旧档世界事件补录回读未确认');
+    }
   }
   if (Object.keys(unknownStatusInserts).length > 0) {
     await writeDirectInsert(

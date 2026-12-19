@@ -495,7 +495,8 @@ describe('completion persistence and follow-up pairs', () => {
     vi.mocked(globalThis.updateVariablesWith).mockImplementation(updater => {
       writeCount += 1;
       if (writeCount === 1) {
-        throw new Error('final settlement transaction failed');
+        // 模拟原子存储在提交前明确拒绝。普通监听器异常无法证明未写入。
+        throw Object.assign(new Error('final settlement transaction failed'), { eraWriteNotApplied: true });
       }
       variables = updater(clone(variables)) as typeof variables;
       return clone(variables);
@@ -539,7 +540,7 @@ describe('completion persistence and follow-up pairs', () => {
         variables.stat_data.参与事件[sourceName] && !nextVariables.stat_data.参与事件[sourceName];
       if (failParticipationDelete && deletedParticipation) {
         failParticipationDelete = false;
-        throw new Error('participation delete failed');
+        throw Object.assign(new Error('participation delete failed'), { eraWriteNotApplied: true });
       }
       variables = nextVariables;
       return clone(variables);
@@ -577,7 +578,7 @@ describe('completion persistence and follow-up pairs', () => {
         nextVariables.stat_data.事件系统.已完成事件[sourceName] !== undefined;
       if (failCompletedWrite && insertedCompletedState) {
         failCompletedWrite = false;
-        throw new Error('completed-state write failed');
+        throw Object.assign(new Error('completed-state write failed'), { eraWriteNotApplied: true });
       }
       variables = nextVariables;
       return clone(variables);

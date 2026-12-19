@@ -37,25 +37,79 @@ export class GeneratedEventDataProvider {
   constructor({ baseUrl, fetcher } = {}) {
     this.baseUrl = resolveBaseUrl(baseUrl || globalThis.ERA_EVENT_DATA_BASE_URL || DEFAULT_EVENT_DATA_BASE_URL);
     this.fetcher = fetcher || globalThis.fetch?.bind(globalThis);
-    this.manifestPromise = null;
+    this.manifestCache = new Map();
     this.shardPromises = new Map();
     this.checkpointPromises = new Map();
+    this.retryAfter = new Map();
+  }
+
+  // 成功和在途请求共享。旧请求晚到的失败不能移除后续请求。
+  cached(cache, key, load) {
+    if (!cache.has(key)) {
+      const pending = load().catch(error => {
+        if (cache.get(key) === pending) cache.delete(key);
+        throw error;
+      });
+      cache.set(key, pending);
+    }
+    return cache.get(key);
   }
 
   async fetchJson(file) {
     if (typeof this.fetcher !== 'function') {
       throw new Error('事件运行时资产需要 fetch；请检查浏览器环境或显式注入 fetcher');
     }
-    const response = await this.fetcher(resolveAssetUrl(this.baseUrl, file));
-    if (!response?.ok) {
-      throw new Error(`加载事件运行时资产失败 (${response?.status || 'unknown'}): ${file}`);
+    const url = resolveAssetUrl(this.baseUrl, file);
+    const waitMs = (this.retryAfter.get(url) || 0) - Date.now();
+    if (waitMs > 0) throw new Error(`事件资源限流，请在 ${Math.ceil(waitMs / 1000)} 秒后重试: ${file}`);
+    this.retryAfter.delete(url);
+    const deadline = Date.now() + 10000;
+    for (let attempt = 0; ; attempt++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`加载事件运行时资产超时: ${file}`);
+      const controller = new AbortController();
+      let timer;
+      let delay = 200 * 2 ** attempt;
+      let retryable = true;
+      try {
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`加载事件运行时资产超时: ${file}`));
+            controller.abort();
+          }, Math.min(4000, remaining));
+        });
+        const response = await Promise.race([this.fetcher(url, { signal: controller.signal, cache: 'no-cache' }), timeout]);
+        if (!response?.ok) {
+          const status = response?.status;
+          retryable = [408, 429, 500, 502, 503, 504].includes(status);
+          const header = response?.headers?.get?.('Retry-After')?.trim();
+          if (header) {
+            const ms = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
+            if (Number.isFinite(ms) && ms > 0) {
+              delay = Math.max(delay, ms);
+              if (status === 429 && (attempt >= 2 || Date.now() + delay >= deadline)) {
+                this.retryAfter.set(url, Date.now() + ms);
+              }
+            }
+          }
+          throw new Error(`加载事件运行时资产失败 (${status || 'unknown'}): ${file}`);
+        }
+        return await Promise.race([response.json(), timeout]);
+      } catch (error) {
+        if (!retryable || error?.name === 'SyntaxError' || error?.name === 'AbortError' ||
+          attempt >= 2 || Date.now() + delay >= deadline) {
+          throw error;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+      await new Promise(resolve => setTimeout(resolve, delay));
     }
-    return response.json();
   }
 
   async loadManifest() {
-    if (!this.manifestPromise) {
-      this.manifestPromise = this.fetchJson('manifest.json').then(manifest => {
+    return this.cached(this.manifestCache, 'manifest', () =>
+      this.fetchJson('manifest.json').then(manifest => {
         if (!isPlainObject(manifest) || manifest.schemaVersion !== 1) {
           throw new Error('事件运行时 manifest schemaVersion 不受支持');
         }
@@ -68,25 +122,20 @@ export class GeneratedEventDataProvider {
           throw new Error('事件运行时 manifest 缺少 events/shards');
         }
         return manifest;
-      });
-    }
-    return this.manifestPromise;
+      }),
+    );
   }
 
   async loadShard(shard) {
     const shardId = typeof shard === 'string' ? shard : shard?.id;
     const shardInfo = typeof shard === 'string' ? null : shard;
     if (!shardId) throw new Error('loadShard 需要 shard id');
-    if (!this.shardPromises.has(shardId)) {
-      this.shardPromises.set(
-        shardId,
-        this.fetchJson(shardInfo?.file || `shards/${shardId}.json`).then(payload => {
-          if (!isPlainObject(payload?.definitions)) throw new Error(`事件分片 ${shardId} 缺少 definitions`);
-          return payload.definitions;
-        }),
-      );
-    }
-    return this.shardPromises.get(shardId);
+    return this.cached(this.shardPromises, shardId, () =>
+      this.fetchJson(shardInfo?.file || `shards/${shardId}.json`).then(payload => {
+        if (!isPlainObject(payload?.definitions)) throw new Error(`事件分片 ${shardId} 缺少 definitions`);
+        return payload.definitions;
+      }),
+    );
   }
 
   async loadDefinitions(runtimeKeys = []) {
@@ -103,9 +152,14 @@ export class GeneratedEventDataProvider {
     const definitions = {};
     await Promise.all(
       [...byShard.entries()].map(async ([shardId, keys]) => {
-        const shard = await this.loadShard(shardId);
+        const request = this.loadShard(shardId);
+        const pending = this.shardPromises.get(shardId);
+        const shard = await request;
         for (const key of keys) {
-          if (!Object.prototype.hasOwnProperty.call(shard, key)) throw new Error(`事件分片 ${shardId} 缺少 ${key}`);
+          if (!Object.prototype.hasOwnProperty.call(shard, key) || !isPlainObject(shard[key])) {
+            if (this.shardPromises.get(shardId) === pending) this.shardPromises.delete(shardId);
+            throw new Error(`事件分片 ${shardId} 缺少 ${key}`);
+          }
           definitions[key] = shard[key];
         }
       }),
@@ -123,20 +177,16 @@ export class GeneratedEventDataProvider {
       candidate = checkpoint;
     }
     if (!candidate) return null;
-    if (!this.checkpointPromises.has(candidate.id)) {
-      this.checkpointPromises.set(
-        candidate.id,
-        this.fetchJson(candidate.file).then(checkpoint => {
-          if (checkpoint?.manifestRuntimeKeyVersion !== EVENT_RUNTIME_KEY_VERSION) {
-            throw new Error(
-              `事件检查点键版本不受支持: ${checkpoint?.manifestRuntimeKeyVersion}，需要 ${EVENT_RUNTIME_KEY_VERSION}`,
-            );
-          }
-          return checkpoint;
-        }),
-      );
-    }
-    return this.checkpointPromises.get(candidate.id);
+    return this.cached(this.checkpointPromises, candidate.id, () =>
+      this.fetchJson(candidate.file).then(checkpoint => {
+        if (checkpoint?.manifestRuntimeKeyVersion !== EVENT_RUNTIME_KEY_VERSION) {
+          throw new Error(
+            `事件检查点键版本不受支持: ${checkpoint?.manifestRuntimeKeyVersion}，需要 ${EVENT_RUNTIME_KEY_VERSION}`,
+          );
+        }
+        return checkpoint;
+      }),
+    );
   }
 }
 

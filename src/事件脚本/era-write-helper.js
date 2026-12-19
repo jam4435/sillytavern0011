@@ -1,4 +1,5 @@
 import { log, logWarning } from './era-utils.js';
+import { captureTaskGuard } from './era-task-context.js';
 import {
   getHistoryEventMessageContext,
   recordHistoryEventForensics,
@@ -13,8 +14,14 @@ import {
 } from '../shared/directVariableWrite';
 
 const RECENT_SIGNATURE_TTL_MS = 3000;
-const pendingSignatures = new Set();
+const pendingSignatures = new Map();
 const recentSignatures = new Map();
+// An unknown dispatch may have landed even when neither readback nor ACK proves it.
+// Keep it blocked until the context changes or an explicit recovery protocol resolves it.
+const unconfirmedSignatures = new Map();
+const initialMkBindings = new Map();
+const MAX_UNCONFIRMED_PER_CHAT = 1000;
+const MAX_UNCONFIRMED_TOTAL = 10000;
 
 function isPlainObject(value) {
   return Object.prototype.toString.call(value) === '[object Object]';
@@ -54,6 +61,11 @@ function pruneRecentSignatures(now = Date.now()) {
       recentSignatures.delete(signature);
     }
   }
+  for (const signature of initialMkBindings.keys()) {
+    if (!pendingSignatures.has(signature) && !recentSignatures.has(signature) && !unconfirmedSignatures.has(signature)) {
+      initialMkBindings.delete(signature);
+    }
+  }
 }
 
 function isDuplicateSignature(signature) {
@@ -62,8 +74,25 @@ function isDuplicateSignature(signature) {
   return pendingSignatures.has(signature) || recentSignatures.has(signature);
 }
 
-function markPending(signature) {
-  pendingSignatures.add(signature);
+function markPending(signature, chatId) {
+  pendingSignatures.set(signature, chatId);
+}
+
+function findTrackedSignature(signature, initialSignature, mk) {
+  pruneRecentSignatures();
+  const tracked = key => pendingSignatures.has(key) || recentSignatures.has(key) || unconfirmedSignatures.has(key);
+  if (tracked(signature)) return signature;
+  if (mk !== null && tracked(initialSignature)) {
+    const boundMk = initialMkBindings.get(initialSignature);
+    if (boundMk === undefined) initialMkBindings.set(initialSignature, mk);
+    if (boundMk === undefined || boundMk === mk) return initialSignature;
+  }
+  return signature;
+}
+
+function hasUnconfirmedCapacity(chatId) {
+  const values = [...pendingSignatures.values(), ...unconfirmedSignatures.values()];
+  return values.length < MAX_UNCONFIRMED_TOTAL && values.filter(value => value === chatId).length < MAX_UNCONFIRMED_PER_CHAT;
 }
 
 function markDone(signature) {
@@ -344,6 +373,15 @@ function getLatestMessageText(message) {
   return '';
 }
 
+function getCurrentMessageTextOrNull() {
+  try {
+    const message = getChatMessages(-1, { include_swipes: true })?.[0];
+    return message ? getLatestMessageText(message) : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseVariableBlocks(message) {
   const text = getLatestMessageText(message);
   if (!text.includes('<Variable')) return [];
@@ -408,10 +446,11 @@ function matchesTransactionWriteDone(detail, transactionId, transactionSignature
   return !!observedSignature && observedSignature === transactionSignature;
 }
 
-function getTransactionContextKey() {
+function getTransactionContext(includeMk = true) {
   let chatId = '';
   let messageId = null;
   let swipeId = null;
+  let mk = null;
   try {
     chatId = String(SillyTavern?.getCurrentChatId?.() || '');
   } catch {
@@ -421,10 +460,33 @@ function getTransactionContextKey() {
     const latestMessage = getChatMessages(-1, { include_swipes: true })?.[0];
     messageId = latestMessage?.message_id ?? latestMessage?.messageId ?? latestMessage?.id ?? null;
     swipeId = latestMessage?.swipe_id ?? latestMessage?.swipeId ?? null;
+    mk = getLatestMessageText(latestMessage).match(/"era-message-key"\s*=\s*"([^"]+)"/)?.[1] ?? null;
   } catch {
     // 未能读取楼层时仍可依赖操作签名；未知结果路径会再次回读。
   }
-  return stableStringify({ chatId, messageId, swipeId });
+  return { chatId, messageId, swipeId, ...(includeMk ? { mk } : {}) };
+}
+
+function getTransactionContextKey() {
+  return stableStringify(getTransactionContext());
+}
+
+function captureWriteGuard() {
+  const assertTask = captureTaskGuard();
+  const context = stableStringify(getTransactionContext(false));
+  let mk = getTransactionContext().mk;
+  const assertContext = () => {
+    assertTask();
+    const current = getTransactionContext();
+    if (stableStringify(getTransactionContext(false)) !== context || (mk !== null && current.mk !== mk)) {
+      throw new Error('ERA 写入目标聊天、楼层、swipe 或 MK 已变化');
+    }
+    if (mk === null && current.mk !== null) {
+      mk = current.mk;
+      assertContext.onFirstMk?.(mk);
+    }
+  };
+  return assertContext;
 }
 
 async function waitForTransactionWriteDone(transactionId, transactionSignature, detail, timeoutMs, timeoutMessage) {
@@ -523,7 +585,8 @@ async function waitForManualSyncWriteDone(reason, timeoutMs = 5000) {
   });
 }
 
-async function rereadTransactionState(expectedStat, effectiveOperations, reason) {
+async function rereadTransactionState(expectedStat, effectiveOperations, reason, assertContext) {
+  assertContext();
   let latestMessage = null;
   try {
     latestMessage = getChatMessages(-1, { include_swipes: true })?.[0] || null;
@@ -532,6 +595,7 @@ async function rereadTransactionState(expectedStat, effectiveOperations, reason)
   }
 
   const latestVariables = await getVariables({ type: 'chat' });
+  assertContext();
   const persisted = transactionExpectationMatches(latestVariables?.stat_data || {}, expectedStat, effectiveOperations);
   const messageWritten = transactionBlocksWritten(latestMessage, effectiveOperations);
   return { persisted, messageWritten, latestMessage, latestVariables };
@@ -556,42 +620,55 @@ function traceEventTransaction(stage, { transactionId, reason, operations, vars,
   }
 }
 
-export async function writeEraTransaction(operations, reason = 'era-transaction', options = {}) {
+export async function writeEraTransactionResult(operations, reason = 'era-transaction', options = {}) {
+  const assertContext = captureWriteGuard();
   const normalizedOperations = (Array.isArray(operations) ? operations : [])
     .map(normalizeTransactionOperation)
     .filter(Boolean);
-  if (normalizedOperations.length === 0) {
+  if (normalizedOperations.length === 0 || normalizedOperations.length !== operations.length) {
     log(`跳过空 ERA 事务: ${reason}`);
-    return false;
+    return { status: 'invalid' };
   }
 
   const currentVariables = await getVariables({ type: 'chat' });
+  assertContext();
+  const context = getTransactionContext();
+  const makeSignature = value => stableStringify({ context: stableStringify(value), operations: normalizedOperations });
+  const transactionSignature = makeSignature(context);
+  const signature = `era-transaction:${transactionSignature}`;
+  if (context.mk === null) assertContext.onFirstMk = mk => { if (!initialMkBindings.has(signature)) initialMkBindings.set(signature, mk); };
+  const trackedSignature = findTrackedSignature(signature, `era-transaction:${makeSignature({ ...context, mk: null })}`, context.mk);
   const beforeStatData = cloneJson(currentVariables?.stat_data || {});
   const { expectedStat, effectiveOperations } = buildTransactionExpectation(currentVariables, normalizedOperations);
   if (effectiveOperations.length === 0) {
+    // update 缺少目标、insert 与现有值冲突均可能生成空补丁，不能当成已达成。
+    if (normalizedOperations.some(({ type, payload }) =>
+      type !== 'delete' && !objectContainsPatch(currentVariables?.stat_data, payload))) {
+      return { status: 'invalid' };
+    }
+    unconfirmedSignatures.delete(trackedSignature);
     log(`跳过无有效变更的 ERA 事务: ${reason}`);
-    return true;
+    return { status: 'no-change' };
   }
 
-  const transactionSignature = stableStringify({
-    context: getTransactionContextKey(),
-    operations: effectiveOperations,
-  });
-  const signature = `era-transaction:${transactionSignature}`;
   const signatureHash = hashStableString(transactionSignature);
-  if (isDuplicateSignature(signature)) {
+  if (isDuplicateSignature(trackedSignature) || unconfirmedSignatures.has(trackedSignature)) {
     recordHistoryEventForensics('era-transaction-duplicate-suppressed', {
       ...getHistoryEventMessageContext(currentVariables),
       reason,
       signatureHash,
-      duplicateState: pendingSignatures.has(signature) ? 'in-flight' : 'recently-confirmed',
-      recentConfirmedAgeMs: recentSignatures.has(signature)
-        ? Date.now() - recentSignatures.get(signature)
+      duplicateState: pendingSignatures.has(trackedSignature) ? 'in-flight' : unconfirmedSignatures.has(trackedSignature) ? 'unconfirmed' : 'recently-confirmed',
+      recentConfirmedAgeMs: recentSignatures.has(trackedSignature)
+        ? Date.now() - recentSignatures.get(trackedSignature)
         : null,
       operationCount: effectiveOperations.length,
     });
     log(`跳过重复 ERA 事务: ${reason}`);
-    return false;
+    return { status: pendingSignatures.has(trackedSignature) ? 'duplicate-in-flight' : unconfirmedSignatures.has(trackedSignature) ? 'unconfirmed' : 'duplicate-confirmed' };
+  }
+  if (!hasUnconfirmedCapacity(context.chatId)) {
+    logWarning(`未确认写入过多，暂停新事务以避免丢失去重证据: ${reason}`);
+    return { status: 'unconfirmed' };
   }
 
   const transactionId =
@@ -605,9 +682,10 @@ export async function writeEraTransaction(operations, reason = 'era-transaction'
   traceEventTransaction('era-transaction-before', {
     transactionId, reason, operations: effectiveOperations, vars: currentVariables, stat: beforeStatData,
   });
-  markPending(signature);
+  markPending(signature, context.chatId);
   const startedAt = Date.now();
   try {
+    assertContext();
     const writeDoneDetail = await waitForTransactionWriteDone(
       transactionId,
       transactionSignature,
@@ -615,7 +693,9 @@ export async function writeEraTransaction(operations, reason = 'era-transaction'
       options.timeoutMs ?? 20000,
       options.timeoutMessage ?? `ERA 事务写入完成信号超时: ${reason}`,
     );
+    assertContext();
     const finalVariables = await getVariables({ type: 'chat' });
+    assertContext();
     // 仅诊断 ACK 后的实际字段差异：此阶段不改变确认结果，也不触发补偿事务。
     if (!transactionExpectationMatches(finalVariables?.stat_data || {}, expectedStat, effectiveOperations)) {
       recordHistoryEventForensics('era-transaction-ack-readback-mismatch', {
@@ -627,6 +707,7 @@ export async function writeEraTransaction(operations, reason = 'era-transaction'
       });
       logWarning(`ERA 事务 ACK 已收到，但即时回读与预期不一致（只读诊断）: ${reason}`);
     }
+    assertContext();
     await emitConfirmedEraVariableWriteDone({
       source: 'event-script',
       operation: 'replace',
@@ -644,8 +725,16 @@ export async function writeEraTransaction(operations, reason = 'era-transaction'
     });
     markDone(signature);
     log(`ERA 事务写入完成: ${reason}`);
-    return true;
+    return { status: 'confirmed' };
   } catch (error) {
+    // A dispatched write is not cancellable. Never read or synchronize a new target.
+    try {
+      assertContext();
+    } catch {
+      releasePending(signature);
+      unconfirmedSignatures.set(signature, context.chatId);
+      return { status: 'unconfirmed' };
+    }
     const errorMessage = error instanceof Error ? error.message : String(error);
     recordHistoryEventForensics('era-transaction-unconfirmed', {
       ...getHistoryEventMessageContext(currentVariables),
@@ -656,93 +745,137 @@ export async function writeEraTransaction(operations, reason = 'era-transaction'
       operationCount: effectiveOperations.length,
     });
     logWarning(`ERA 事务结果未知，开始回读消息与最终变量: ${reason}`, error);
-    let reread = await rereadTransactionState(expectedStat, effectiveOperations, reason);
-    if (reread.persisted || reread.messageWritten) {
-      logWarning(
-        `ERA 事务${reread.persisted ? '最终变量已落库' : '变量块已写入消息'}但 writeDone 未确认，` +
-          `执行 manual_sync 且禁止自动重发: ${reason}`,
-      );
-      if (!reread.persisted) {
-        // 消息变量块已经落下时，必须等待 ERA 同一笔同步真正结束后再回读。
-        // 超时也只读最终状态，不自动重放不确定的事务。
-        await waitForManualSyncWriteDone(reason, options.syncTimeoutMs ?? 5000);
-        reread = await rereadTransactionState(expectedStat, effectiveOperations, reason);
-      } else {
-        // 最终 stat 已可直接证明落地；后台同步仅用于对齐 ERA，不阻塞确认。
-        try {
-          void Promise.resolve(eventEmit('manual_sync')).catch(syncError => {
-            logWarning(`ERA 已落库事务的后台 manual_sync 失败: ${reason}`, syncError);
-          });
-        } catch (syncError) {
-          logWarning(`ERA 已落库事务的后台 manual_sync 发送失败: ${reason}`, syncError);
+    let reread;
+    try {
+      reread = await rereadTransactionState(expectedStat, effectiveOperations, reason, assertContext);
+      if (error?.eraWriteNotApplied === true && reread.latestMessage && !reread.messageWritten &&
+        deepEqual(reread.latestVariables?.stat_data || {}, beforeStatData)) {
+        releasePending(signature);
+        logWarning(`ERA 明确报告未执行且回读无变化，可手动重试: ${reason}`, error);
+        return { status: 'failed' };
+      }
+      if (reread.persisted || reread.messageWritten) {
+        logWarning(
+          `ERA 事务${reread.persisted ? '最终变量已落库' : '变量块已写入消息'}但 writeDone 未确认，` +
+            `执行 manual_sync 且禁止自动重发: ${reason}`,
+        );
+        if (!reread.persisted) {
+          // 消息变量块已经落下时，必须等待 ERA 同一笔同步真正结束后再回读。
+          // 超时也只读最终状态，不自动重放不确定的事务。
+          assertContext();
+          await waitForManualSyncWriteDone(reason, options.syncTimeoutMs ?? 5000);
+          assertContext();
+          reread = await rereadTransactionState(expectedStat, effectiveOperations, reason, assertContext);
+        } else {
+          // 最终 stat 已可直接证明落地；后台同步仅用于对齐 ERA，不阻塞确认。
+          try {
+            assertContext();
+            void Promise.resolve(eventEmit('manual_sync')).catch(syncError => {
+              logWarning(`ERA 已落库事务的后台 manual_sync 失败: ${reason}`, syncError);
+            });
+          } catch (syncError) {
+            logWarning(`ERA 已落库事务的后台 manual_sync 发送失败: ${reason}`, syncError);
+          }
         }
       }
-    }
 
-    recordHistoryEventForensics('era-transaction-reread-result', {
-      ...getHistoryEventMessageContext(reread.latestVariables),
-      transactionId, reason, signatureHash,
-      elapsedMs: Date.now() - startedAt,
-      persisted: reread.persisted,
-      messageWritten: reread.messageWritten,
-      outcome: reread.persisted ? 'confirmed-by-reread' : reread.messageWritten ? 'message-only' : 'unconfirmed',
-    });
-    if (reread.persisted) {
-      await emitConfirmedEraVariableWriteDone({
-        source: 'event-script',
-        operation: 'replace',
-        reason,
-        eventName: 'era:transactionByObject',
-        refreshHint: 'event-state',
-        confirmation: {
-          message_id: reread.latestMessage?.message_id ?? reread.latestMessage?.messageId ?? undefined,
-          transactionId,
-          transactionIds: [transactionId],
-        },
-        detail,
-        beforeStatData,
-        afterStatData: cloneJson(reread.latestVariables?.stat_data || {}),
+      recordHistoryEventForensics('era-transaction-reread-result', {
+        ...getHistoryEventMessageContext(reread.latestVariables),
+        transactionId, reason, signatureHash,
+        elapsedMs: Date.now() - startedAt,
+        persisted: reread.persisted,
+        messageWritten: reread.messageWritten,
+        outcome: reread.persisted ? 'confirmed-by-reread' : reread.messageWritten ? 'message-only' : 'unconfirmed',
       });
-      traceEventTransaction('era-transaction-reread-confirmed', {
-        transactionId, reason, operations: effectiveOperations, vars: reread.latestVariables,
-        stat: reread.latestVariables?.stat_data,
-        confirmation: { message_id: reread.latestMessage?.message_id ?? null },
-      });
-      markDone(signature);
-      return true;
-    }
+      if (reread.persisted) {
+        assertContext();
+        await emitConfirmedEraVariableWriteDone({
+          source: 'event-script',
+          operation: 'replace',
+          reason,
+          eventName: 'era:transactionByObject',
+          refreshHint: 'event-state',
+          confirmation: {
+            message_id: reread.latestMessage?.message_id ?? reread.latestMessage?.messageId ?? undefined,
+            transactionId,
+            transactionIds: [transactionId],
+          },
+          detail,
+          beforeStatData,
+          afterStatData: cloneJson(reread.latestVariables?.stat_data || {}),
+        });
+        traceEventTransaction('era-transaction-reread-confirmed', {
+          transactionId, reason, operations: effectiveOperations, vars: reread.latestVariables,
+          stat: reread.latestVariables?.stat_data,
+          confirmation: { message_id: reread.latestMessage?.message_id ?? null },
+        });
+        markDone(signature);
+        return { status: 'confirmed' };
+      }
 
-    if (reread.messageWritten) {
-      markDone(signature);
-      logWarning(`ERA 事务块已写入但 manual_sync 后仍未确认最终变量，保留短期去重: ${reason}`);
-    } else {
+      if (reread.messageWritten) {
+        releasePending(signature);
+        unconfirmedSignatures.set(signature, context.chatId);
+        logWarning(`ERA 事务块已写入但 manual_sync 后仍未确认最终变量，保留短期去重: ${reason}`);
+      } else {
+        releasePending(signature);
+        unconfirmedSignatures.set(signature, context.chatId);
+        logWarning(`ERA 事务回读未确认消息块或最终变量，禁止本次调用自动重发: ${reason}`);
+      }
+      return { status: 'unconfirmed' };
+    } catch (recoveryError) {
       releasePending(signature);
-      logWarning(`ERA 事务回读未确认消息块或最终变量，禁止本次调用自动重发: ${reason}`);
+      unconfirmedSignatures.set(signature, context.chatId);
+      logWarning(`ERA 事务回读中断，结果未确认: ${reason}`, recoveryError);
+      return { status: 'unconfirmed' };
     }
-    return false;
   }
 }
 
-export async function writeDirectChatVariables(action, payload, reason = 'direct-chat-write') {
+export async function writeEraTransaction(operations, reason = 'era-transaction', options = {}) {
+  const result = await writeEraTransactionResult(operations, reason, options);
+  return result.status === 'confirmed' || result.status === 'no-change';
+}
+
+export async function writeDirectChatVariablesResult(action, payload, reason = 'direct-chat-write') {
+  const assertContext = captureWriteGuard();
+  if (!['insert', 'update', 'delete', 'assign'].includes(action) || !isPlainObject(payload)) {
+    return { status: 'invalid' };
+  }
   const currentVariables = await getVariables({ type: 'chat' });
+  assertContext();
+  const context = getTransactionContext();
+  const makeSignature = value => `direct:${stableStringify(value)}:${action}:${stableStringify(payload)}`;
+  const signature = makeSignature(context);
+  if (context.mk === null) assertContext.onFirstMk = mk => { if (!initialMkBindings.has(signature)) initialMkBindings.set(signature, mk); };
+  const trackedSignature = findTrackedSignature(signature, makeSignature({ ...context, mk: null }), context.mk);
   const currentStat = currentVariables?.stat_data || {};
+  const beforeStat = cloneJson(currentStat);
+  const beforeMessageText = getCurrentMessageTextOrNull();
   const effectivePatch = buildEffectivePatch(action, currentStat, payload);
 
   if (!effectivePatch) {
+    if (action !== 'delete' && !objectContainsPatch(currentStat, payload)) return { status: 'invalid' };
+    unconfirmedSignatures.delete(trackedSignature);
     log(`跳过空 ${action} 直接写入: ${reason}`);
-    return false;
+    return { status: 'no-change' };
   }
 
-  const signature = `direct:${action}:${stableStringify(effectivePatch)}`;
-  if (isDuplicateSignature(signature)) {
+  if (isDuplicateSignature(trackedSignature) || unconfirmedSignatures.has(trackedSignature)) {
     log(`跳过重复 ${action} 直接写入: ${reason}`);
-    return false;
+    return { status: pendingSignatures.has(trackedSignature) ? 'duplicate-in-flight' : unconfirmedSignatures.has(trackedSignature) ? 'unconfirmed' : 'duplicate-confirmed' };
+  }
+  if (!hasUnconfirmedCapacity(context.chatId)) {
+    logWarning(`未确认写入过多，暂停新的直接写入: ${reason}`);
+    return { status: 'unconfirmed' };
   }
 
-  markPending(signature);
+  markPending(signature, context.chatId);
   try {
+    assertContext();
     await writeDirectChatTransaction(
       variables => {
+        assertContext();
         const nextVariables = variables || {};
         if (!isPlainObject(nextVariables.stat_data)) {
           nextVariables.stat_data = {};
@@ -755,17 +888,41 @@ export async function writeDirectChatVariables(action, payload, reason = 'direct
         source: 'event-script',
         operation: action,
         refreshHint: 'event-state',
+        assertContext,
       },
     );
 
+    assertContext();
+
     log(`直接写入完成: ${reason}`);
-    releasePending(signature);
-    return true;
+    markDone(signature);
+    return { status: 'confirmed' };
   } catch (error) {
+    if (error?.eraWriteNotApplied === true) {
+      try {
+        assertContext();
+        const latestVariables = await getVariables({ type: 'chat' });
+        assertContext();
+        const latestMessageText = getCurrentMessageTextOrNull();
+        if (beforeMessageText !== null && deepEqual(latestVariables?.stat_data || {}, beforeStat) && latestMessageText === beforeMessageText) {
+          releasePending(signature);
+          logWarning(`直接写入明确未执行且回读无变化，可手动重试: ${reason}`, error);
+          return { status: 'failed' };
+        }
+      } catch {
+        // 不能确认原上下文和现场时保留未确认状态。
+      }
+    }
+    unconfirmedSignatures.set(signature, context.chatId);
     releasePending(signature);
     logWarning(`直接写入失败: ${reason}`, error);
-    return false;
+    return { status: 'unconfirmed' };
   }
+}
+
+export async function writeDirectChatVariables(action, payload, reason = 'direct-chat-write') {
+  const result = await writeDirectChatVariablesResult(action, payload, reason);
+  return result.status === 'confirmed';
 }
 
 export const writeDirectInsert = (payload, reason) => writeDirectChatVariables('insert', payload, reason);
@@ -780,7 +937,7 @@ export async function writeEraCommand(command, payload, reason = command, option
     return false;
   }
 
-  markPending(signature);
+  markPending(signature, getTransactionContext().chatId);
   try {
     const operation =
       command === 'era:insertByObject'
