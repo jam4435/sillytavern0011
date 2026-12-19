@@ -195,4 +195,57 @@ describe('ERA dispatcher transaction correlation', () => {
     expect(patcher.ApplyVarChange).not.toHaveBeenCalled();
     expect(command.emitWriteDoneEvent).not.toHaveBeenCalled();
   });
+
+  it('回滚后应用失败时报告错误且不发送成功确认', async () => {
+    patcher.ApplyVarChange.mockRejectedValueOnce(new Error('apply failed'));
+    const { dispatchAndExecuteTask } = await import('./dispatcher');
+    await expect(dispatchAndExecuteTask({
+      type: 'era:apiWrite', detail: { messageId: 7, transactionId: 'failed' }, timestamp: Date.now(),
+    }, null)).rejects.toThrow('apply failed');
+    expect(rollback.rollbackByMk).toHaveBeenCalledOnce();
+    expect(command.emitWriteDoneEvent).not.toHaveBeenCalled();
+    expect(key.updateLatestSelectedMk).not.toHaveBeenCalled();
+  });
+
+  it('收尾失败时向队列报告异常且不发送成功确认', async () => {
+    key.updateLatestSelectedMk.mockRejectedValueOnce(new Error('finalize failed'));
+    const { dispatchAndExecuteTask } = await import('./dispatcher');
+    await expect(dispatchAndExecuteTask({
+      type: 'era:apiWrite', detail: { messageId: 7, transactionId: 'failed' }, timestamp: Date.now(),
+    }, null)).rejects.toThrow('finalize failed');
+    expect(command.emitWriteDoneEvent).not.toHaveBeenCalled();
+  });
+
+  it('无 MK 目标仅新增 MK 时允许后续 API 执行', async () => {
+    let content = '正文';
+    const getTarget = () => ({ message_id: 7, role: 'assistant', message: content, swipe_id: 0 });
+    vi.stubGlobal('getChatMessages', vi.fn(() => [getTarget()]));
+    key.ensureMkForLatestMessage.mockImplementationOnce(async () => {
+      content = '<era_data>{"era-message-key"="new"}</era_data>\n正文';
+      return { mk: 'new', message_id: 7, isNewKey: false };
+    });
+    const { dispatchAndExecuteTask } = await import('./dispatcher');
+    const queuedJob = {
+      type: 'era:transactionByObject', detail: { transactionId: 'tx', operations: [] }, timestamp: Date.now(),
+      apiTarget: { messageId: 7, swipeId: 0, version: 'content:正文' },
+    };
+    await dispatchAndExecuteTask(queuedJob, null);
+    await dispatchAndExecuteTask({ ...queuedJob, detail: { transactionId: 'tx2', operations: [] } }, null);
+    expect(command.transactionByObject).toHaveBeenCalledTimes(2);
+  });
+
+  it('确保 MK 期间同 swipe 内容被替换时拒绝 API 执行', async () => {
+    let content = '正文';
+    vi.stubGlobal('getChatMessages', vi.fn(() => [{ message_id: 7, role: 'assistant', message: content, swipe_id: 0 }]));
+    key.ensureMkForLatestMessage.mockImplementationOnce(async () => {
+      content = '替换后的正文';
+      return { mk: 'new', message_id: 7, isNewKey: false };
+    });
+    const { dispatchAndExecuteTask } = await import('./dispatcher');
+    await expect(dispatchAndExecuteTask({
+      type: 'era:transactionByObject', detail: { transactionId: 'tx', operations: [] }, timestamp: Date.now(),
+      apiTarget: { messageId: 7, swipeId: 0, version: 'content:正文' },
+    }, null)).rejects.toThrow('准备期间已改变');
+    expect(command.transactionByObject).not.toHaveBeenCalled();
+  });
 });

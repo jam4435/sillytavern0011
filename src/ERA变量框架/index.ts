@@ -16,7 +16,7 @@
 
 import { EVENT_GROUPS } from './events/merger';
 import { pushToQueue } from './events/queue';
-import { consumeInternalMessageUpdatedEvent } from '../shared/internalMessageUpdateGuard';
+import { captureWriteContext, invalidateWriteContext, isWriteContextCurrent } from './utils/writeContext';
 import { ensureEraStringValueEncodingV2 } from './utils/era_data';
 import { recordHistoryBranchMkAudit } from '../shared/historyBranchMkAudit';
 
@@ -49,17 +49,22 @@ eventsToListen.forEach(ev => {
   // 当前聊天首次加载或切换聊天时，先完成旧字符串值编码迁移，再进入正常 ERA 队列。
   if (ev === tavern_events.APP_READY || ev === tavern_events.CHAT_CHANGED) {
     eventOn(ev, (detail: any) => {
+      if (ev === tavern_events.CHAT_CHANGED) invalidateWriteContext();
+      const context = captureWriteContext();
       recordHistoryBranchMkAudit(ev === tavern_events.CHAT_CHANGED ? 'era-chat-changed-before-queue' : 'era-app-ready-before-queue');
       void ensureEraStringValueEncodingV2()
         .catch(error => console.error('[ERA] 字符串值编码迁移失败，将继续正常事件处理。', error))
-        .finally(() => pushToQueue(ev, detail));
+        .finally(() => { if (isWriteContextCurrent(context)) pushToQueue(ev, detail); });
     });
     return;
   }
 
   // `eventOn` 是酒馆助手提供的全局函数，用于注册事件监听。
   // 当事件 `ev` 触发时，回调函数被调用，并将事件类型 `ev` 和事件详情 `detail` 推入队列。
-  eventOn(ev, (detail: any) => pushToQueue(ev, detail));
+  eventOn(ev, (detail: any) => {
+    if (ev === tavern_events.MESSAGE_SWIPED) invalidateWriteContext();
+    pushToQueue(ev, detail);
+  });
 });
 
 // 某些宿主恢复 iframe 时 APP_READY 可能已经发生；DOM ready 后再做一次幂等兜底。

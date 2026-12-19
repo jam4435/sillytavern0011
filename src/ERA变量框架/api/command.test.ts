@@ -11,7 +11,7 @@ const diagnostics = vi.hoisted(() => ({
 }));
 
 const messages = vi.hoisted(() => ({
-  findLastAiMessage: vi.fn(async () => ({ message_id: 7 })),
+  findLastAiMessage: vi.fn(() => ({ message_id: 7 })),
   getMessageContent: vi.fn(() => '正文'),
   updateMessageContent: vi.fn(async () => undefined),
 }));
@@ -37,12 +37,89 @@ vi.mock('../utils/log', () => ({
 describe('ERA API command write scheduling', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubGlobal('getChatMessages', vi.fn((id: string | number) =>
+      Number(id) === 7 ? [{ message_id: 7, role: 'assistant' }] : []));
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.resetModules();
+  });
+
+  it('75ms 延迟期间 A→B→A 不得把旧任务写入同楼号的新上下文', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    let chat = 'A';
+    vi.stubGlobal('SillyTavern', { getCurrentChatId: () => chat });
+    const { updateByObject } = await import('./command');
+    const { invalidateWriteContext } = await import('../utils/writeContext');
+    updateByObject({ player: { hp: 10 } });
+    chat = 'B'; invalidateWriteContext();
+    chat = 'A'; invalidateWriteContext();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(messages.updateMessageContent).not.toHaveBeenCalled();
+  });
+
+  it('75ms 延迟期间切换同楼 swipe 时拒绝旧写入', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    let swipe = 0;
+    vi.stubGlobal('getChatMessages', vi.fn(() => [{ message_id: 7, role: 'assistant', swipe_id: swipe }]));
+    messages.findLastAiMessage.mockImplementationOnce(() => ({ message_id: 7, swipe_id: 0 }));
+    const { updateByObject } = await import('./command');
+    updateByObject({ player: { hp: 10 } });
+    swipe = 1;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(messages.updateMessageContent).not.toHaveBeenCalled();
+  });
+
+  it('同楼同 swipe 原位重生成替换 MK 时拒绝旧写入', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    messages.getMessageContent.mockReturnValueOnce('<era_data>{"era-message-key"="old"}</era_data>');
+    messages.getMessageContent.mockReturnValueOnce('<era_data>{"era-message-key"="new"}</era_data>');
+    const { updateByObject } = await import('./command');
+    updateByObject({ player: { hp: 10 } });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(messages.updateMessageContent).not.toHaveBeenCalled();
+  });
+
+  it('消息写入在途时切档，不发旧任务的应用通知', async () => {
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    let finish!: () => void;
+    messages.updateMessageContent.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const emit = vi.fn(async () => undefined);
+    vi.stubGlobal('eventEmit', emit);
+    const { updateByObject } = await import('./command');
+    const { invalidateWriteContext } = await import('../utils/writeContext');
+    updateByObject({ player: { hp: 10 } });
+    await vi.waitFor(() => expect(messages.updateMessageContent).toHaveBeenCalledOnce());
+    invalidateWriteContext();
+    finish();
+    await vi.waitFor(() => expect(diagnostics.recordEraDiagnosticError).toHaveBeenCalled());
+    expect(emit).not.toHaveBeenCalledWith('era:apiWrite', expect.anything());
+  });
+
+  it('等待旧事务确认时切档会释放等待，新上下文可继续写入', async () => {
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    vi.stubGlobal('eventEmit', vi.fn(async () => undefined));
+    const { transactionByObject, updateByObject } = await import('./command');
+    const { invalidateWriteContext } = await import('../utils/writeContext');
+    transactionByObject({ transactionId: 'old', operations: [{ type: 'insert', payload: { a: 1 } }] });
+    await vi.waitFor(() => expect(messages.updateMessageContent).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect((listeners.get('era:writeDone') ?? new Set()).size).toBeGreaterThan(0));
+    invalidateWriteContext();
+    updateByObject({ b: 2 });
+    await vi.waitFor(() => expect(messages.updateMessageContent).toHaveBeenCalledTimes(2));
+  });
+
+  it('事务校验失败明确标记尚未入队', async () => {
+    const { transactionByObject } = await import('./command');
+    expect(() => transactionByObject({ transactionId: '', operations: [] })).toThrow(
+      expect.objectContaining({ eraWriteNotApplied: true, message: expect.stringContaining('transactionId') }),
+    );
+    expect(messages.updateMessageContent).not.toHaveBeenCalled();
   });
 
   it('隐藏页同步入队会经 microtask 合并，并实际启动一次写入', async () => {

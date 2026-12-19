@@ -88,6 +88,19 @@ describe('runDirectChatVariableWrite', () => {
     expect(eventEmitMock).not.toHaveBeenCalled();
   });
 
+  it('写入后上下文失效时不向新聊天发送完成事件', async () => {
+    let valid = true;
+    const assertContext = () => { if (!valid) throw new Error('context changed'); };
+    await expect(runDirectChatVariableWrite(
+      { source: 'event-script', operation: 'update', reason: 'guarded-write' },
+      async () => { valid = false; return {}; },
+      undefined,
+      undefined,
+      assertContext,
+    )).rejects.toThrow('context changed');
+    expect(eventEmitMock).not.toHaveBeenCalled();
+  });
+
   it('checkout journal 存在时阻止前端派生写入，但不阻止事件脚本显式写入', async () => {
     createHistoryCheckoutJournal({
       targetNodeId: 'target',

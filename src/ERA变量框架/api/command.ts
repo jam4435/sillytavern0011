@@ -31,6 +31,7 @@ import {
 } from '../utils/diagnostics';
 import { Logger } from '../utils/log';
 import { findLastAiMessage, getMessageContent, updateMessageContent } from '../utils/message';
+import { captureWriteContext, getWriteTargetVersion, isWriteContextCurrent, isWriteTargetVersionCurrent, onWriteContextInvalidated } from '../utils/writeContext';
 
 const logger = new Logger('api-command');
 
@@ -41,6 +42,9 @@ interface ApiWriteJob {
   diagnosticIds?: string[];
   transactionIds?: string[];
   targetMessageId?: number;
+  writeContext?: ReturnType<typeof captureWriteContext>;
+  targetSwipeId?: number;
+  targetVersion?: string;
 }
 
 const API_WRITE_FLUSH_DELAY = 75;
@@ -133,7 +137,11 @@ function mergeDeleteUnion(target: Record<string, any>, source: Record<string, an
 function mergeJobInto(targetJob: ApiWriteJob, sourceJob: ApiWriteJob) {
   if (
     targetJob.blockTag !== sourceJob.blockTag ||
-    targetJob.targetMessageId !== sourceJob.targetMessageId
+    targetJob.targetMessageId !== sourceJob.targetMessageId ||
+    targetJob.writeContext?.generation !== sourceJob.writeContext?.generation ||
+    targetJob.writeContext?.chatId !== sourceJob.writeContext?.chatId ||
+    targetJob.targetSwipeId !== sourceJob.targetSwipeId ||
+    targetJob.targetVersion !== sourceJob.targetVersion
   ) {
     return false;
   }
@@ -162,6 +170,9 @@ function mergeAdjacentJobs(jobs: ApiWriteJob[]) {
       diagnosticIds: [...(job.diagnosticIds ?? [])],
       transactionIds: [...(job.transactionIds ?? [])],
       targetMessageId: job.targetMessageId,
+      writeContext: job.writeContext,
+      targetSwipeId: job.targetSwipeId,
+      targetVersion: job.targetVersion,
     };
     const lastJob = merged[merged.length - 1];
     if (lastJob && mergeJobInto(lastJob, normalizedJob)) {
@@ -245,14 +256,17 @@ function waitForTransactionWriteDone(messageId: number, transactionIds: string[]
   let ended = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let registration: { stop?: () => void } | null = null;
+  let removeInvalidationListener = () => {};
   const complete = (confirmed: boolean) => {
     if (ended) return;
     ended = true;
     if (timer) clearTimeout(timer);
     registration?.stop?.();
+    removeInvalidationListener();
     finish(confirmed);
   };
   try {
+    removeInvalidationListener = onWriteContextInvalidated(() => complete(false));
     registration = eventOn('era:writeDone', (payload: any) => {
       if (payload?.message_id !== messageId || payload?.actions?.apiWrite !== true) return;
       const ids = [
@@ -282,7 +296,12 @@ async function flushApiWriteQueue() {
     // 一次 flush 只处理同一个目标楼层的连续任务，避免不同楼层的事务被合并。
     const targetMessageId = apiWriteQueue[0]?.targetMessageId;
     const jobs: ApiWriteJob[] = [];
-    while (apiWriteQueue.length > 0 && apiWriteQueue[0].targetMessageId === targetMessageId) {
+    const firstJob = apiWriteQueue[0];
+    while (apiWriteQueue.length > 0 && apiWriteQueue[0].targetMessageId === targetMessageId &&
+      apiWriteQueue[0].writeContext?.generation === firstJob?.writeContext?.generation &&
+      apiWriteQueue[0].writeContext?.chatId === firstJob?.writeContext?.chatId &&
+      apiWriteQueue[0].targetSwipeId === firstJob?.targetSwipeId &&
+      apiWriteQueue[0].targetVersion === firstJob?.targetVersion) {
       jobs.push(apiWriteQueue.shift()!);
     }
     if (jobs.length === 0) {
@@ -310,8 +329,8 @@ async function flushApiWriteQueue() {
     });
 
     try {
-      const targetMessage = targetMessageId === undefined
-        ? await findLastAiMessage()
+      if (!firstJob.writeContext || !isWriteContextCurrent(firstJob.writeContext)) throw new Error('API 写入上下文已过期');
+      const targetMessage = targetMessageId === undefined ? null
         : getChatMessages(targetMessageId, { role: 'assistant', include_swipes: true })
           .find(message => message.message_id === targetMessageId) ?? null;
       if (!targetMessage) {
@@ -329,6 +348,10 @@ async function flushApiWriteQueue() {
           reason: 'target-message-not-found',
         });
         return;
+      }
+      if (Number(targetMessage.swipe_id ?? 0) !== firstJob.targetSwipeId) throw new Error('API 写入目标 swipe 已改变');
+      if (!firstJob.targetVersion || !isWriteTargetVersionCurrent(firstJob.targetVersion, getMessageContent(targetMessage))) {
+        throw new Error('API 写入目标消息版本已改变');
       }
 
       const originalContent = getMessageContent(targetMessage) ?? '';
@@ -370,7 +393,16 @@ async function flushApiWriteQueue() {
         },
         flushId,
       );
+      if (!isWriteContextCurrent(firstJob.writeContext)) throw new Error('API 写入上下文已过期');
       await updateMessageContent(targetMessage, newContent, flushId);
+      if (!isWriteContextCurrent(firstJob.writeContext)) throw new Error('API 写入后上下文已过期，停止后续确认');
+      const currentTarget = getChatMessages(targetMessageId!, { role: 'assistant', include_swipes: true })
+        .find(message => message.message_id === targetMessageId);
+      if (!currentTarget || Number(currentTarget.swipe_id ?? 0) !== firstJob.targetSwipeId ||
+        (firstJob.targetVersion?.startsWith('mk:') &&
+          getWriteTargetVersion(getMessageContent(currentTarget)) !== firstJob.targetVersion)) {
+        throw new Error('API 写入后目标 swipe 已改变，停止后续确认');
+      }
 
       updateEraDiagnosticState('apiWriteFlush', {
         flushId,
@@ -645,15 +677,23 @@ function scheduleApiWriteFlush() {
  */
 function performApiWrites(jobs: ApiWriteJob[]) {
   const parentDiagnosticId = getActiveEraDiagnosticTask();
+  const writeContext = captureWriteContext();
   // 先完整克隆整批任务，再一次性追加。任一 payload 无法序列化时，队列不会留下半个事务。
   const queuedJobs = jobs.map(job => {
     const diagnosticId = createEraDiagnosticId('era-api-write');
+    const target = job.targetMessageId === undefined
+      ? findLastAiMessage()
+      : getChatMessages(job.targetMessageId, { role: 'assistant', include_swipes: true })
+        .find(message => message.message_id === job.targetMessageId);
     return {
       blockTag: job.blockTag,
       blockContent: cloneJson(job.blockContent || {}),
       diagnosticIds: [diagnosticId],
       transactionIds: [...(job.transactionIds ?? [])],
-      targetMessageId: job.targetMessageId,
+      targetMessageId: job.targetMessageId ?? target?.message_id,
+      targetSwipeId: target ? Number(target.swipe_id ?? 0) : undefined,
+      targetVersion: target ? getWriteTargetVersion(getMessageContent(target)) : undefined,
+      writeContext,
     } satisfies ApiWriteJob;
   });
 
@@ -798,17 +838,21 @@ function assertValidTransactionDetail(detail: unknown): asserts detail is EraTra
  * 同步入队可确保 75ms 调度只更新一次消息并只触发一次 `era:apiWrite`。
  */
 export function transactionByObject(detail: EraTransactionDetail) {
-  assertValidTransactionDetail(detail);
-  const transactionId = detail.transactionId.trim();
-  const jobs = detail.operations.map(
-    operation =>
-      ({
-        blockTag: getTransactionBlockTag(operation),
-        blockContent: operation.payload,
-        transactionIds: [transactionId],
-        targetMessageId: detail.targetMessageId,
-      }) satisfies ApiWriteJob,
-  );
+  let jobs: ApiWriteJob[];
+  try {
+    assertValidTransactionDetail(detail);
+    const transactionId = detail.transactionId.trim();
+    // 提前完成 JSON 序列化校验；此处仍未触及 API 写入队列。
+    jobs = detail.operations.map(operation => ({
+      blockTag: getTransactionBlockTag(operation),
+      blockContent: cloneJson(operation.payload),
+      transactionIds: [transactionId],
+      targetMessageId: detail.targetMessageId,
+    }));
+  } catch (error) {
+    if (error instanceof Error) Object.assign(error, { eraWriteNotApplied: true });
+    throw error;
+  }
   performApiWrites(jobs);
 }
 

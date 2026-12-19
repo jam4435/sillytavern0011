@@ -91,6 +91,7 @@ export interface DirectChatTransactionOptions {
   source?: DirectVariableWriteSource;
   operation?: DirectVariableWriteOperation;
   refreshHint?: DirectVariableWriteRefreshHint;
+  assertContext?: () => void;
 }
 
 function assertFrontendWriteAllowed(source: DirectVariableWriteSource): void {
@@ -355,9 +356,12 @@ export async function runDirectChatVariableWrite<TResult>(
     before: ReturnType<typeof snapshotHistoryEventForensics>;
     after: ReturnType<typeof snapshotHistoryEventForensics>;
   } | null,
+  assertContext?: () => void,
 ): Promise<TResult> {
   assertFrontendWriteAllowed(metadata.source);
+  assertContext?.();
   const result = await writer();
+  assertContext?.();
   const eventDetail: DirectVariableWriteDoneDetail = {
     version: 1,
     writeId: createVariableWriteId(),
@@ -405,6 +409,7 @@ export async function runDirectChatVariableWrite<TResult>(
   }
 
   variableTraceLogger.log('[runDirectChatVariableWrite] 直接变量写入已完成，准备发送来源事件', eventDetail);
+  assertContext?.();
   try {
     await eventEmit(DIRECT_VARIABLE_WRITE_DONE_EVENT, eventDetail);
   } catch (error) {
@@ -445,6 +450,7 @@ export async function writeDirectChatTransaction(
     () =>
       updateVariablesWith(
         variables => {
+          options.assertContext?.();
           // before 必须在 updater 运行前复制；大量现有 updater 会直接原地修改 variables。
           const beforeStatData = readStatDataSnapshotFromUnknown(variables);
           const nextVariables = updater(variables);
@@ -469,6 +475,7 @@ export async function writeDirectChatTransaction(
       ) as Record<string, unknown>,
     () => ownChanges,
     () => eventSnapshots,
+    options.assertContext,
   );
 }
 

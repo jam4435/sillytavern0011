@@ -103,6 +103,8 @@ export interface EventJob {
   detail?: any;
   timestamp: number;
   diagnosticId?: string;
+  writeContext?: { generation: number; chatId: unknown };
+  apiTarget?: { messageId: number; swipeId: number; version: string } | null;
 }
 
 /**

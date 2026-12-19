@@ -30,6 +30,8 @@ import {
 } from '../utils/diagnostics';
 import { logContext, Logger } from '../utils/log';
 import { collectSyncIdsFromDetail, EventJob, getEventGroup } from './merger';
+import { isWriteContextCurrent, isWriteTargetVersionCurrent } from '../utils/writeContext';
+import { findLastAiMessage, getMessageContent } from '../utils/message';
 
 const logger = new Logger('events-dispatcher');
 
@@ -111,6 +113,7 @@ export async function dispatchAndExecuteTask(job: EventJob, mkToIgnore: IgnoreRu
   let transactionIds: string[] = [];
   let syncIds: string[] = [];
   let finalizationError: unknown;
+  let taskError: unknown;
 
   setActiveEraDiagnosticTask(diagnosticId);
   updateEraDiagnosticState('activeTask', {
@@ -128,6 +131,7 @@ export async function dispatchAndExecuteTask(job: EventJob, mkToIgnore: IgnoreRu
   });
 
   const runPhase = async <T>(phase: string, task: () => T | Promise<T>): Promise<T> => {
+    if (job.writeContext && !isWriteContextCurrent(job.writeContext)) throw new Error('ERA 任务上下文已过期');
     currentPhase = phase;
     updateEraDiagnosticState('activeTask', {
       diagnosticId,
@@ -144,6 +148,7 @@ export async function dispatchAndExecuteTask(job: EventJob, mkToIgnore: IgnoreRu
     });
     try {
       const result = await task();
+      if (job.writeContext && !isWriteContextCurrent(job.writeContext)) throw new Error('ERA 任务上下文已过期');
       finishPhase('success');
       return result;
     } catch (error) {
@@ -166,6 +171,22 @@ export async function dispatchAndExecuteTask(job: EventJob, mkToIgnore: IgnoreRu
   if (eventGroup === 'SYNC') recordHistoryBranchMkAudit('era-sync-task-before-mk-ensure', eventType);
 
   try {
+    if (eventGroup === 'API' && job.apiTarget !== undefined) {
+      try {
+        const target = job.apiTarget && getChatMessages(job.apiTarget.messageId, { include_swipes: true })
+          ?.find(message => message.message_id === job.apiTarget!.messageId);
+        if (!target || Number(target.swipe_id ?? 0) !== job.apiTarget!.swipeId ||
+          !isWriteTargetVersionCurrent(job.apiTarget!.version, getMessageContent(target))) {
+          throw new Error('ERA API 入队时的目标楼层或 swipe 已不可用');
+        }
+        if (!Number.isInteger(detail?.targetMessageId) && findLastAiMessage()?.message_id !== job.apiTarget!.messageId) {
+          throw new Error('ERA API 入队时的最新 assistant 楼层已改变');
+        }
+      } catch (error) {
+        if (error instanceof Error) Object.assign(error, { eraWriteNotApplied: true });
+        throw error;
+      }
+    }
     // **前置保障**: 确保最新消息有 MK 并设置日志上下文。
     const {
       mk,
@@ -272,6 +293,16 @@ export async function dispatchAndExecuteTask(job: EventJob, mkToIgnore: IgnoreRu
       // 在同步完成后，强制重新渲染消息以触发宏
       forceRenderRecentMessages();
     } else if (eventGroup === 'API') {
+      // MK 确保步骤是异步的，完成后重新读取目标，防止同 swipe 原位替换。
+      if (job.apiTarget !== undefined) {
+        const target = job.apiTarget && getChatMessages(job.apiTarget.messageId, { include_swipes: true })
+          ?.find(message => message.message_id === job.apiTarget!.messageId);
+        if (!target || Number(target.swipe_id ?? 0) !== job.apiTarget!.swipeId ||
+          !isWriteTargetVersionCurrent(job.apiTarget!.version, getMessageContent(target)) ||
+          (!Number.isInteger(detail?.targetMessageId) && findLastAiMessage()?.message_id !== job.apiTarget!.messageId)) {
+          throw new Error('ERA API 目标在准备期间已改变');
+        }
+      }
       actionsTaken.api = true;
       // API 事件是“即发即忘”的，同步调用处理器将任务推入 api.ts 的队列后立即返回，不阻塞事件队列。
       if (eventType === ERA_API_EVENTS.INSERT_BY_OBJECT) insertByObject(detail);
@@ -287,6 +318,7 @@ export async function dispatchAndExecuteTask(job: EventJob, mkToIgnore: IgnoreRu
     }
   } catch (error) {
     taskOutcome = 'error';
+    taskError = error;
     recordEraDiagnosticError(
       'events-dispatcher',
       'task-body-error',
@@ -305,7 +337,7 @@ export async function dispatchAndExecuteTask(job: EventJob, mkToIgnore: IgnoreRu
     try {
       // 仅当本轮处理中实际执行了 ERA 核心操作时，才校准并广播事件
       // --- 3. 触发写入完成事件 ---
-      if (actionsTaken.rollback || actionsTaken.apply || actionsTaken.resync) {
+      if (taskOutcome === 'success' && (actionsTaken.rollback || actionsTaken.apply || actionsTaken.resync)) {
         // **后置保障**: 强制校准 `SelectedMks` 的最新记录。
         await runPhase('finalize-selected-mk', () => updateLatestSelectedMk());
 
@@ -328,6 +360,7 @@ export async function dispatchAndExecuteTask(job: EventJob, mkToIgnore: IgnoreRu
 
         // 在所有操作（包括校准）完成后，获取最新状态并广播事件
         if (logContext.mk && message_id !== null) {
+          if (job.writeContext && !isWriteContextCurrent(job.writeContext)) throw new Error('ERA 任务上下文已过期');
           const { meta: metaData, stat: statData } = getEraData();
           const selectedMks = _.get(metaData, SEL_PATH, []);
           const editLogs = _.get(metaData, LOGS_PATH, {});
@@ -388,6 +421,7 @@ export async function dispatchAndExecuteTask(job: EventJob, mkToIgnore: IgnoreRu
       );
       finalizationError = error;
     } finally {
+      logContext.mk = '';
       finishTaskWatchdog(taskOutcome, {
         eventType,
         eventGroup,
@@ -402,6 +436,9 @@ export async function dispatchAndExecuteTask(job: EventJob, mkToIgnore: IgnoreRu
 
   if (finalizationError) {
     throw finalizationError;
+  }
+  if (taskOutcome === 'error') {
+    throw taskError;
   }
 
   return mkToIgnore;

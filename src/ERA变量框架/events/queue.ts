@@ -25,6 +25,8 @@ import {
 } from '../utils/diagnostics';
 import { dispatchAndExecuteTask, IgnoreRule } from './dispatcher';
 import { EVENT_DEBOUNCE_MAP, EventJob, getEventGroup, mergeEventBatch } from './merger';
+import { captureWriteContext, getWriteTargetVersion, isWriteContextCurrent } from '../utils/writeContext';
+import { findLastAiMessage, getMessageContent } from '../utils/message';
 
 const logger = new Logger('events-queue');
 
@@ -51,7 +53,21 @@ let unlockSignal: (() => void) | null = null;
 export function pushToQueue(type: string, detail?: any) {
   const diagnosticId = createEraDiagnosticId('era-event');
   logger.debug('pushToQueue', `接收到事件: ${type}，已推入队列。`, { detail });
-  eventQueue.push({ type, detail, timestamp: Date.now(), diagnosticId });
+  let apiTarget: EventJob['apiTarget'];
+  if (getEventGroup(type) === 'API') {
+    try {
+      const targetId = detail?.targetMessageId;
+      const message = Number.isInteger(targetId)
+        ? getChatMessages(targetId, { role: 'assistant', include_swipes: true })?.find(item => item.message_id === targetId)
+        : findLastAiMessage();
+      apiTarget = message && Number.isInteger(message.message_id)
+        ? { messageId: message.message_id, swipeId: Number(message.swipe_id ?? 0), version: getWriteTargetVersion(getMessageContent(message)) }
+        : null;
+    } catch {
+      apiTarget = null;
+    }
+  }
+  eventQueue.push({ type, detail, timestamp: Date.now(), diagnosticId, writeContext: captureWriteContext(), apiTarget });
   updateEraDiagnosticState('queue', {
     isProcessing,
     isWaiting,
@@ -122,83 +138,136 @@ async function processQueue() {
   // 【加锁】
   // 正式开始处理，加锁以阻止其他调用进入。
   isProcessing = true;
-  updateEraDiagnosticState('queue', {
-    processingId,
-    isProcessing,
-    isWaiting,
-    length: eventQueue.length,
-    headType: eventQueue[0]?.type ?? null,
-    headDiagnosticId: eventQueue[0]?.diagnosticId ?? null,
-  });
-  recordEraDiagnostic('events-queue', 'lock-acquired', {
-    queueLength: eventQueue.length,
-    firstType: eventQueue[0]?.type ?? null,
-  }, processingId);
-  logger.log('processQueue', '处理器启动');
-
-  // 【防抖】
-  const firstJob = eventQueue[0];
-  const group = getEventGroup(firstJob.type);
-  if (group !== 'API') {
-    const debounceTime = EVENT_DEBOUNCE_MAP.get(firstJob.type) ?? 300;
-    logger.log('processQueue', `启动事件收集窗口，等待 ${debounceTime}ms...`);
-    await new Promise(resolve => setTimeout(resolve, debounceTime));
-  }
-
-  // 【调试日志】
-  logger.debug(
-    'processQueue',
-    '事件收集窗口关闭，准备处理的队列内容:',
-    () => JSON.stringify(eventQueue.map(e => e.type)),
-  );
-
-  // 【循环处理】
-  // 只要队列不为空，就持续处理。这能确保在防抖期间新到达的事件也被纳入处理范围。
-  let mkToIgnore: IgnoreRule | null = null;
-  while (eventQueue.length > 0) {
-    const batchToProcess = eventQueue.splice(0, eventQueue.length);
-    const finalJobs = mergeEventBatch(batchToProcess);
-    recordEraDiagnostic('events-queue', 'batch-merged', {
-      originalCount: batchToProcess.length,
-      finalCount: finalJobs.length,
-      originalJobs: batchToProcess.map(job => ({ type: job.type, diagnosticId: job.diagnosticId })),
-      finalJobs: finalJobs.map(job => ({ type: job.type, diagnosticId: job.diagnosticId })),
+  let outcome: 'success' | 'error' = 'success';
+  try {
+    updateEraDiagnosticState('queue', {
+      processingId,
+      isProcessing,
+      isWaiting,
+      length: eventQueue.length,
+      headType: eventQueue[0]?.type ?? null,
+      headDiagnosticId: eventQueue[0]?.diagnosticId ?? null,
+    });
+    recordEraDiagnostic('events-queue', 'lock-acquired', {
+      queueLength: eventQueue.length,
+      firstType: eventQueue[0]?.type ?? null,
     }, processingId);
+    logger.log('processQueue', '处理器启动');
 
+    // 【防抖】
+    const firstJob = eventQueue[0];
+    const group = getEventGroup(firstJob.type);
+    if (group !== 'API') {
+      const debounceTime = EVENT_DEBOUNCE_MAP.get(firstJob.type) ?? 300;
+      logger.log('processQueue', `启动事件收集窗口，等待 ${debounceTime}ms...`);
+      await new Promise(resolve => setTimeout(resolve, debounceTime));
+    }
+
+    // 【调试日志】
     logger.debug(
       'processQueue',
-      `开始处理一个新批次，包含 ${batchToProcess.length} 个原始事件，合并后为 ${finalJobs.length} 个任务。`,
+      '事件收集窗口关闭，准备处理的队列内容:',
+      () => JSON.stringify(eventQueue.map(e => e.type)),
     );
 
-    for (const job of finalJobs) {
-      const newIgnoreRule = await dispatchAndExecuteTask(job, mkToIgnore);
-      mkToIgnore = newIgnoreRule;
+    // 【循环处理】
+    // 只要队列不为空，就持续处理。这能确保在防抖期间新到达的事件也被纳入处理范围。
+    let mkToIgnore: IgnoreRule | null = null;
+    while (eventQueue.length > 0) {
+      const batchToProcess = eventQueue.splice(0, eventQueue.length).filter(job => {
+        if (!job.writeContext || isWriteContextCurrent(job.writeContext)) return true;
+        recordEraDiagnostic('events-queue', 'stale-job-rejected', { type: job.type }, job.diagnosticId);
+        return false;
+      });
+      if (batchToProcess.length === 0) continue;
+      let finalJobs: EventJob[];
+      try {
+        finalJobs = mergeEventBatch(batchToProcess);
+      } catch (error) {
+        // 合并失败尚未执行任何任务；逐项合并以隔离坏任务，保留其他任务的原始顺序。
+        outcome = 'error';
+        finalJobs = [];
+        for (const job of batchToProcess) {
+          try {
+            finalJobs.push(...mergeEventBatch([job]));
+          } catch (jobError) {
+            recordEraDiagnosticError('events-queue', 'batch-merge-failed', jobError, {
+              type: job.type, diagnosticId: job.diagnosticId,
+            }, job.diagnosticId);
+          }
+        }
+        logger.error('processQueue', `事件批次合并失败: ${String(error)}`, error);
+      }
+      const batchContext = captureWriteContext();
+      try { recordEraDiagnostic('events-queue', 'batch-merged', {
+        originalCount: batchToProcess.length,
+        finalCount: finalJobs.length,
+        originalJobs: batchToProcess.map(job => ({ type: job.type, diagnosticId: job.diagnosticId })),
+        finalJobs: finalJobs.map(job => ({ type: job.type, diagnosticId: job.diagnosticId })),
+      }, processingId); } catch { /* 诊断故障不能丢弃已经合并的任务 */ }
+
+      try { logger.debug(
+        'processQueue',
+        `开始处理一个新批次，包含 ${batchToProcess.length} 个原始事件，合并后为 ${finalJobs.length} 个任务。`,
+      ); } catch { /* 同上 */ }
+
+      for (const job of finalJobs) {
+        try {
+          if (!isWriteContextCurrent(job.writeContext ?? batchContext)) {
+            recordEraDiagnostic('events-queue', 'stale-job-rejected', { type: job.type }, job.diagnosticId);
+            continue;
+          }
+          job.writeContext ??= batchContext;
+          mkToIgnore = await dispatchAndExecuteTask(job, mkToIgnore);
+        } catch (error) {
+          // 该项可能已经部分落库，不重放；后续合并后的任务直接按原顺序执行。
+          outcome = 'error';
+          try { recordEraDiagnosticError('events-queue', 'task-failed', error, {
+            type: job.type, diagnosticId: job.diagnosticId,
+          }, job.diagnosticId); } catch { /* 不阻断后续任务 */ }
+          try { logger.error('processQueue', `事件 ${job.type} 执行失败: ${String(error)}`, error); } catch { /* 同上 */ }
+        }
+      }
+      logger.debug('processQueue', '本轮批次处理完毕。');
     }
-    logger.debug('processQueue', '本轮批次处理完毕。');
-  }
 
-  // 【解锁并通知】
-  isProcessing = false;
-  updateEraDiagnosticState('queue', {
-    processingId: null,
-    isProcessing,
-    isWaiting,
-    length: eventQueue.length,
-    headType: eventQueue[0]?.type ?? null,
-    headDiagnosticId: eventQueue[0]?.diagnosticId ?? null,
-  });
-  recordEraDiagnostic('events-queue', 'lock-released', {
-    queueLength: eventQueue.length,
-    hasUnlockWaiter: Boolean(unlockSignal),
-  }, processingId);
-  finishWatchdog('success', { queueLength: eventQueue.length });
-  logger.log('processQueue', '处理器空闲，已释放锁。');
-
-  // 如果有等待者，则发送解锁信号，让它立即开始。
-  if (unlockSignal) {
-    logger.debug('processQueue', '通知排队的处理器开始工作。');
+  } catch (error) {
+    outcome = 'error';
+    throw error;
+  } finally {
+    // 释放锁和唤醒不依赖诊断或日志，避免收尾异常锁死队列。
+    isProcessing = false;
     const signal = unlockSignal;
     unlockSignal = null;
-    signal();
-  }
+    signal?.();
+    let watchdogFinished = false;
+    try {
+      updateEraDiagnosticState('queue', {
+        processingId: null,
+        isProcessing,
+        isWaiting,
+        length: eventQueue.length,
+        headType: eventQueue[0]?.type ?? null,
+        headDiagnosticId: eventQueue[0]?.diagnosticId ?? null,
+      });
+      recordEraDiagnostic('events-queue', 'lock-released', {
+        queueLength: eventQueue.length,
+        hasUnlockWaiter: Boolean(unlockSignal),
+      }, processingId);
+      finishWatchdog(outcome, { queueLength: eventQueue.length });
+      watchdogFinished = true;
+      logger.log('processQueue', '处理器空闲，已释放锁。');
+
+      // 如果有等待者，则发送解锁信号，让它立即开始。
+    } finally {
+      // 诊断自身抛错时也尽力结束 watchdog。
+      try {
+        if (!watchdogFinished) finishWatchdog('error', { queueLength: eventQueue.length });
+      } finally {
+        if (!signal && eventQueue.length > 0) void processQueue().catch(error =>
+          logger.error('processQueue', `队列恢复失败: ${String(error)}`, error),
+        );
+      }
+    }
+    }
 }
