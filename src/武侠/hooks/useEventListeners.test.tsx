@@ -402,4 +402,72 @@ describe('useEventListeners', () => {
 
     expect(onChatChanged).toHaveBeenCalledTimes(1);
   });
+
+  it('父组件重渲染更换回调引用时不重绑监听器，也不丢失进行中的活跃回合', async () => {
+    const firstSettled = vi.fn();
+    const secondSettled = vi.fn();
+    const updateGameState = vi.fn();
+    const { rerender } = renderHook(
+      ({ onSettled }) =>
+        useEventListeners({
+          updateGameState,
+          setCurrentMaintext: vi.fn(),
+          setCurrentOptions: vi.fn(),
+          onEventRoundSettled: onSettled,
+        }),
+      { initialProps: { onSettled: firstSettled } },
+    );
+
+    const initialRegisterCount = eventOnMock.mock.calls.length;
+
+    await act(async () => {
+      await emitMockEvent('wuxia:turn-lifecycle', {
+        phase: 'start',
+        roundId: 'round-survives-rerender',
+        chatId: 'test-chat',
+      });
+    });
+
+    rerender({ onSettled: secondSettled });
+    expect(eventOnMock.mock.calls.length).toBe(initialRegisterCount);
+
+    await act(async () => {
+      await emitMockEvent('wuxia:turn-events-settled', {
+        roundId: 'round-survives-rerender',
+        chatId: 'test-chat',
+        messageId: 12,
+        status: 'failed',
+        error: '后续线索计数事务未确认',
+      });
+      vi.advanceTimersByTime(10);
+    });
+
+    expect(firstSettled).not.toHaveBeenCalled();
+    expect(secondSettled).toHaveBeenCalledTimes(1);
+    expect(secondSettled).toHaveBeenCalledWith(
+      expect.objectContaining({
+        roundId: 'round-survives-rerender',
+        status: 'failed',
+        error: '后续线索计数事务未确认',
+      }),
+    );
+    expect(updateGameState).toHaveBeenCalledTimes(1);
+  });
+
+  it('忽略非当前聊天的 event-admission-confirmed 迟到通知', async () => {
+    const updateGameState = vi.fn();
+    renderHook(() =>
+      useEventListeners({
+        updateGameState,
+        setCurrentMaintext: vi.fn(),
+        setCurrentOptions: vi.fn(),
+      }),
+    );
+
+    await act(async () => {
+      await emitMockEvent('wuxia:event-admission-confirmed', { chatId: 'other-chat' });
+    });
+
+    expect(updateGameState).not.toHaveBeenCalled();
+  });
 });

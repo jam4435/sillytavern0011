@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useRef } from 'react';
 import type { GameState } from '../types';
 import type { SummarySettings } from '../utils/settingsManager';
 import {
@@ -106,6 +106,13 @@ async function finalizeHistoryNodeAfterEvents(): Promise<void> {
     worldTimeText,
   });
 }
+
+const isTurnChatStillActive = (expectedChatId: string): boolean => {
+  if (!expectedChatId || expectedChatId === 'unknown') return true;
+  const currentChatId = readCurrentChatIdForTurn();
+  if (!currentChatId || currentChatId === 'unknown') return true;
+  return currentChatId === expectedChatId;
+};
 
 /**
  * 读取当前聊天 ID（用于回合成功完成事件的去重与归档）。
@@ -349,13 +356,10 @@ export function useMessageHandler({
   showLoading,
   showError,
   dismissToast,
-  updateGameState,
   setCurrentMaintext,
   setCurrentOptions,
   beginDebugRound,
   patchLatestDebugRound,
-  currentMaintext,
-  currentOptions,
   summarySettings,
   onVariableTurnStart,
   onVariableAssistantReply,
@@ -364,6 +368,7 @@ export function useMessageHandler({
   onVariableTurnSettled,
   onAssistantDisplayCommit,
 }: UseMessageHandlerOptions) {
+  const turnInFlightRef = useRef(false);
   const refreshAssistantStateFromFinalText = useCallback(
     (finalText: string) => {
       const displayText = normalizeDisplayedMessageContent(finalText) || finalText;
@@ -553,6 +558,14 @@ export function useMessageHandler({
 
   const handleSendMessage = useCallback(
     async (message: string, options: SendMessageOptions = {}): Promise<string> => {
+      if (turnInFlightRef.current) {
+        messageLogger.warn('⚠️ [useMessageHandler] 已有回合正在执行，忽略并发发送请求');
+        if (options.autoAdvance) {
+          throw new Error('当前已有回合正在执行，无法并发自动推进。');
+        }
+        return '';
+      }
+      turnInFlightRef.current = true;
       const rawPlayerInput = options.rawPlayerInput?.trim() || '';
       messageLogger.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
       messageLogger.log('🚀 开始发送消息流程');
@@ -745,6 +758,21 @@ export function useMessageHandler({
         }
 
         if (resultText) {
+          if (!isTurnChatStillActive(turnChatId)) {
+            messageLogger.warn('⚠️ 生成期间聊天已切换，丢弃旧聊天的楼层写入与后续结算', {
+              turnChatId,
+              currentChatId: readCurrentChatIdForTurn(),
+              roundId: debugRoundId,
+            });
+            recordIframeLifecycleEvent('wuxia-frontend', 'turn-aborted-chat-changed', {
+              stage: 'before-assistant-create',
+              roundId: debugRoundId,
+              turnChatId,
+              currentChatId: readCurrentChatIdForTurn(),
+            });
+            return '';
+          }
+
           // ========== 步骤 3: 解析 AI 回复 ==========
           messageLogger.log('');
           messageLogger.log('📌 [步骤 3] 解析 AI 回复');
@@ -810,11 +838,23 @@ export function useMessageHandler({
           }
           onVariableAssistantReply?.(resultText, assistantMessage?.message_id);
 
+          if (!isTurnChatStillActive(turnChatId)) {
+            messageLogger.warn('⚠️ 聊天已切换，丢弃旧聊天的正文展示与后续结算', {
+              turnChatId,
+              currentChatId: readCurrentChatIdForTurn(),
+              roundId: debugRoundId,
+            });
+            recordIframeLifecycleEvent('wuxia-frontend', 'turn-aborted-chat-changed', {
+              stage: 'before-assistant-commit',
+              roundId: debugRoundId,
+              turnChatId,
+              currentChatId: readCurrentChatIdForTurn(),
+            });
+            return '';
+          }
           // ========== 步骤 5: 手动刷新前端显示 ==========
           messageLogger.log('');
           messageLogger.log('📌 [步骤 5] 手动刷新前端显示');
-          messageLogger.log('当前 currentMaintext 长度:', currentMaintext.length);
-          messageLogger.log('当前 currentOptions:', currentOptions);
           messageLogger.log('即将设置 maintext 长度:', maintext.length);
           messageLogger.log('即将设置 options:', replyOptions);
 
@@ -857,7 +897,7 @@ export function useMessageHandler({
                 logLabel: '额外变量更新',
                 retryAutoAdvanceFailures: options.autoAdvance === true,
               });
-              if (extraUpdateResult?.appended && extraUpdateResult.finalMessageText) {
+              if (extraUpdateResult?.appended && extraUpdateResult.finalMessageText && isTurnChatStillActive(turnChatId)) {
                 refreshAssistantStateFromFinalText(extraUpdateResult.finalMessageText);
               }
               committedVariableBlocks = `${resultText}\n${extraUpdateResult?.appendedBlocks || ''}`;
@@ -933,6 +973,22 @@ export function useMessageHandler({
             }
           }
 
+          if (!isTurnChatStillActive(turnChatId)) {
+            messageLogger.warn('⚠️ 聊天已切换，中止旧聊天的事件结算与历史封存', {
+              turnChatId,
+              currentChatId: readCurrentChatIdForTurn(),
+              roundId: debugRoundId,
+              assistantMessageId: assistantMessage.message_id,
+            });
+            recordIframeLifecycleEvent('wuxia-frontend', 'turn-aborted-chat-changed', {
+              stage: 'before-event-settlement',
+              roundId: debugRoundId,
+              turnChatId,
+              currentChatId: readCurrentChatIdForTurn(),
+            });
+            return '';
+          }
+
           // 回合成功完成（文本已生成、助手楼层已写入、extra 模式下 ERA 写入已确认）
           // → 通知事件脚本扣减线索倒计时（替代 MESSAGE_SENT 的发送即扣）。
           const completedMessageId = assistantMessage.message_id;
@@ -946,9 +1002,17 @@ export function useMessageHandler({
                 roundId: debugRoundId,
               });
               eventsSettled = true;
+              if (!isTurnChatStillActive(turnChatId)) {
+                messageLogger.warn('⚠️ 事件结算确认返回时聊天已切换，跳过历史封存与世界史归档', {
+                  turnChatId,
+                  currentChatId: readCurrentChatIdForTurn(),
+                  roundId: debugRoundId,
+                });
+                return '';
+              }
               await finalizeHistoryNodeAfterEvents();
 
-              if (summarySettings.worldHistoryArchiveEnabled) {
+              if (summarySettings.worldHistoryArchiveEnabled && isTurnChatStillActive(turnChatId)) {
                 try {
                   const worldHistoryResult = await maybeArchiveWorldHistory({
                     settings: summarySettings,
@@ -964,15 +1028,31 @@ export function useMessageHandler({
               }
             } catch (error) {
               turnFinalizationFailed = true;
+              const stageLabel = eventsSettled ? '历史封存阶段' : '事件结算阶段';
+              const failureNotice = eventsSettled
+                ? `正文已保留，但【${stageLabel}】失败，历史节点未封存：${getErrorMessage(error)}`
+                : `正文已保留，但【${stageLabel}】未确认，历史节点未封存：${getErrorMessage(error)}`;
               messageLogger.error('回合已完成，但事件稳定确认或历史封存失败:', error);
-              showError(eventsSettled
-                ? `回合已完成，但自动历史节点封存失败：${getErrorMessage(error)}`
-                : `回合已完成，但事件结算尚未确认，未封存历史节点：${getErrorMessage(error)}`);
+              recordIframeLifecycleEvent('wuxia-frontend', 'turn-settlement-failed', {
+                stage: eventsSettled ? 'history-finalize' : 'event-settlement',
+                roundId: debugRoundId,
+                chatId: turnChatId,
+                messageId: completedMessageId,
+                error: getErrorMessage(error),
+              });
+              if (options.autoAdvance) {
+                throw new PostGenerationStepError(failureNotice, { cause: error });
+              }
+              if (isTurnChatStillActive(turnChatId)) {
+                showError(failureNotice);
+              }
             }
-            onVariableTurnSettled?.(completedMessageId);
+            if (isTurnChatStillActive(turnChatId)) {
+              onVariableTurnSettled?.(completedMessageId);
+            }
           }
 
-          if (!turnFinalizationFailed) dismissToast();
+          if (!turnFinalizationFailed && isTurnChatStillActive(turnChatId)) dismissToast();
           return rawResultText;
         } else {
           // ========== 错误处理: AI 回复为空 ==========
@@ -1028,6 +1108,7 @@ export function useMessageHandler({
         }
         return '';
       } finally {
+        turnInFlightRef.current = false;
         extraVariableUpdateReservation?.release();
         setIsLoading(false);
         if (turnLockRequestStarted) {
@@ -1048,8 +1129,6 @@ export function useMessageHandler({
       }
     },
     [
-      currentMaintext,
-      currentOptions,
       beginDebugRound,
       patchLatestDebugRound,
       prepareExtraVariableUpdateForDecision,
@@ -1140,6 +1219,11 @@ export function useMessageHandler({
   const handleRegenerateLastAssistant = useCallback(async (
     request: RegenerateRequestOptions = {},
   ): Promise<boolean | void> => {
+    if (turnInFlightRef.current) {
+      messageLogger.warn('⚠️ [useMessageHandler] 已有回合正在执行，忽略并发重新生成请求');
+      return false;
+    }
+    turnInFlightRef.current = true;
     const isEditingPreviousInput = typeof request.replacementUserInput === 'string';
     const isAppendingPreviousAssistant = typeof request.previousAssistantAppendText === 'string';
     const actionLabel = isEditingPreviousInput
@@ -1213,6 +1297,20 @@ export function useMessageHandler({
           finishedAt: Date.now(),
         },
       });
+      if (!isTurnChatStillActive(turnChatId)) {
+        messageLogger.warn('⚠️ 聊天已切换，丢弃旧聊天的重生成结果与后续结算', {
+          turnChatId,
+          currentChatId: readCurrentChatIdForTurn(),
+          roundId: debugRoundId,
+        });
+        recordIframeLifecycleEvent('wuxia-frontend', 'turn-aborted-chat-changed', {
+          stage: 'regenerate-before-display',
+          roundId: debugRoundId,
+          turnChatId,
+          currentChatId: readCurrentChatIdForTurn(),
+        });
+        return false;
+      }
       setCurrentMaintext(result.maintext);
       setCurrentOptions(result.options);
       onAssistantDisplayCommit?.(result.assistantMessageId, result.assistantSwipeId);
@@ -1227,8 +1325,10 @@ export function useMessageHandler({
             logLabel: '重新生成后的额外变量更新',
           });
           if (extraUpdateResult?.appended && extraUpdateResult.finalMessageText) {
-            refreshAssistantStateFromFinalText(extraUpdateResult.finalMessageText);
-          } else {
+            if (isTurnChatStillActive(turnChatId)) {
+              refreshAssistantStateFromFinalText(extraUpdateResult.finalMessageText);
+            }
+          } else if (isTurnChatStillActive(turnChatId)) {
             const latestContent = getLastMessageContent();
             if (latestContent) {
               setCurrentMaintext(latestContent);
@@ -1267,6 +1367,21 @@ export function useMessageHandler({
         return true;
       }
 
+      if (!isTurnChatStillActive(turnChatId)) {
+        messageLogger.warn('⚠️ 聊天已切换，中止旧聊天的重生成事件结算与历史封存', {
+          turnChatId,
+          currentChatId: readCurrentChatIdForTurn(),
+          roundId: debugRoundId,
+        });
+        recordIframeLifecycleEvent('wuxia-frontend', 'turn-aborted-chat-changed', {
+          stage: 'regenerate-before-event-settlement',
+          roundId: debugRoundId,
+          turnChatId,
+          currentChatId: readCurrentChatIdForTurn(),
+        });
+        return false;
+      }
+
       // 回合成功完成（重新生成成功，助手楼层新 swipe 已写入、ERA 已确认）
       // → 通知事件脚本扣减线索倒计时。regenerate 的 messageId 不变，事件脚本按 messageId 去重，
       // 因此同一楼层多次 regenerate 只扣一次。
@@ -1280,9 +1395,17 @@ export function useMessageHandler({
             roundId: debugRoundId,
           });
           eventsSettled = true;
+          if (!isTurnChatStillActive(turnChatId)) {
+            messageLogger.warn('⚠️ 重生成事件结算返回时聊天已切换，跳过历史封存与世界史归档', {
+              turnChatId,
+              currentChatId: readCurrentChatIdForTurn(),
+              roundId: debugRoundId,
+            });
+            return false;
+          }
           await finalizeHistoryNodeAfterEvents();
 
-          if (summarySettings.worldHistoryArchiveEnabled) {
+          if (summarySettings.worldHistoryArchiveEnabled && isTurnChatStillActive(turnChatId)) {
             try {
               const worldHistoryResult = await maybeArchiveWorldHistory({
                 settings: summarySettings,
@@ -1298,15 +1421,28 @@ export function useMessageHandler({
           }
         } catch (error) {
           turnFinalizationFailed = true;
+          const stageLabel = eventsSettled ? '历史封存阶段' : '事件结算阶段';
+          const failureNotice = eventsSettled
+            ? `重生成正文已保留，但【${stageLabel}】失败，历史节点未封存：${getErrorMessage(error)}`
+            : `重生成正文已保留，但【${stageLabel}】未确认，历史节点未封存：${getErrorMessage(error)}`;
           messageLogger.error('重新生成已完成，但事件稳定确认或历史封存失败:', error);
-          showError(eventsSettled
-            ? `重新生成已完成，但自动历史节点封存失败：${getErrorMessage(error)}`
-            : `重新生成已完成，但事件结算尚未确认，未封存历史节点：${getErrorMessage(error)}`);
+          recordIframeLifecycleEvent('wuxia-frontend', 'turn-settlement-failed', {
+            stage: eventsSettled ? 'regenerate-history-finalize' : 'regenerate-event-settlement',
+            roundId: debugRoundId,
+            chatId: turnChatId,
+            messageId: targetAssistantMessageId,
+            error: getErrorMessage(error),
+          });
+          if (isTurnChatStillActive(turnChatId)) {
+            showError(failureNotice);
+          }
         }
-        onVariableTurnSettled?.(targetAssistantMessageId);
+        if (isTurnChatStillActive(turnChatId)) {
+          onVariableTurnSettled?.(targetAssistantMessageId);
+        }
       }
 
-      if (!turnFinalizationFailed) dismissToast();
+      if (!turnFinalizationFailed && isTurnChatStillActive(turnChatId)) dismissToast();
       return true;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
@@ -1321,6 +1457,7 @@ export function useMessageHandler({
       showError(`重新生成失败：${errorMessage}`);
       return false;
     } finally {
+      turnInFlightRef.current = false;
       extraVariableUpdateReservation?.release();
       setIsLoading(false);
       if (turnLockRequestStarted) {
@@ -1354,6 +1491,7 @@ export function useMessageHandler({
     onVariableAssistantReply,
     onVariableAiWriteTarget,
     onVariableTurnSettled,
+    onAssistantDisplayCommit,
   ]);
 
   return {

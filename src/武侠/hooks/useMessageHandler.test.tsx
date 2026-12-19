@@ -979,4 +979,103 @@ describe('useMessageHandler extra-variable decision', () => {
     expect(finalizeCurrentTurn).not.toHaveBeenCalled();
   });
 
+  it('自动推进在事件结算失败时保留正文、禁止封存并抛出错误以停止自动推进', async () => {
+    turnEventsAckResponder.stop();
+    eventOn('wuxia:turn-completed', async (payload: Record<string, unknown>) => {
+      await eventEmit(WUXIA_TURN_EVENTS_SETTLED_EVENT, {
+        ...payload,
+        status: 'failed',
+        error: '后续线索计数事务未确认',
+      });
+    });
+
+    const options = createHookOptions(createSummarySettings('inline'));
+    const { result } = renderHook(() => useMessageHandler(options));
+
+    await expect(
+      act(async () => {
+        await result.current.handleAutoAdvanceTurn('继续前行');
+      }),
+    ).rejects.toThrow(/事件结算阶段.*历史节点未封存.*后续线索计数事务未确认/);
+
+    expect(options.setCurrentMaintext).toHaveBeenCalled();
+    expect(finalizeCurrentTurn).not.toHaveBeenCalled();
+    expect(options.dismissToast).not.toHaveBeenCalled();
+    expect(options.showError).toHaveBeenCalledWith(expect.stringContaining('历史节点未封存'));
+  });
+
+  it('发送生成期间切换聊天时，丢弃旧回合的正文刷新、事件结算与历史封存', async () => {
+    const tavernGlobal = globalThis as typeof globalThis & {
+      SillyTavern: { getCurrentChatId: ReturnType<typeof vi.fn> };
+    };
+    const originalChatId = tavernGlobal.SillyTavern.getCurrentChatId.getMockImplementation();
+    tavernGlobal.SillyTavern.getCurrentChatId.mockReturnValue('chat-A');
+
+    globals.generate.mockImplementationOnce(async () => {
+      tavernGlobal.SillyTavern.getCurrentChatId.mockReturnValue('chat-B');
+      return '来自旧聊天 A 的回复正文';
+    });
+
+    const turnCompletedSpy = vi.fn();
+    const completedListener = eventOn('wuxia:turn-completed', turnCompletedSpy);
+    const options = createHookOptions(createSummarySettings('extra'));
+    const { result } = renderHook(() => useMessageHandler(options));
+
+    try {
+      let returned = '';
+      await act(async () => {
+        returned = await result.current.handleSendMessage('留在聊天A的行动');
+      });
+
+      expect(returned).toBe('');
+      expect(globals.createChatMessages).toHaveBeenCalledTimes(1);
+      expect(options.setCurrentMaintext).not.toHaveBeenCalled();
+      expect(turnCompletedSpy).not.toHaveBeenCalled();
+      expect(finalizeCurrentTurn).not.toHaveBeenCalled();
+    } finally {
+      completedListener.stop();
+      if (originalChatId) {
+        tavernGlobal.SillyTavern.getCurrentChatId.mockImplementation(originalChatId);
+      } else {
+        tavernGlobal.SillyTavern.getCurrentChatId.mockReturnValue('test-chat');
+      }
+    }
+  });
+
+  it('回合执行期间并发触发发送与重生成会被同步互斥拦截', async () => {
+    let releaseGenerate!: (value: string) => void;
+    globals.generate.mockImplementationOnce(
+      () =>
+        new Promise<string>(resolve => {
+          releaseGenerate = resolve;
+        }),
+    );
+
+    const options = createHookOptions(createSummarySettings('extra'));
+    const { result } = renderHook(() => useMessageHandler(options));
+
+    let sendPromise!: Promise<string>;
+    let duplicateSendResult = 'not-run';
+    let concurrentRegenResult: boolean | void = true;
+
+    act(() => {
+      sendPromise = result.current.handleSendMessage('第一条行动');
+    });
+
+    await act(async () => {
+      duplicateSendResult = await result.current.handleSendMessage('重复行动');
+      concurrentRegenResult = await result.current.handleRegenerateLastAssistant();
+    });
+
+    expect(duplicateSendResult).toBe('');
+    expect(concurrentRegenResult).toBe(false);
+    expect(regenerateLastAssistantSwipeMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      releaseGenerate('第一条回复正文');
+      await sendPromise;
+    });
+    expect(globals.generate).toHaveBeenCalledTimes(1);
+  });
+
 });

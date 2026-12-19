@@ -91,20 +91,12 @@ const readCurrentChatId = (): string => {
   }
 };
 
-export function useEventListeners({
-  updateGameState,
-  setCurrentMaintext,
-  setCurrentOptions,
-  onMessageSent,
-  onMessageBoundary,
-  onChatChanged,
-  onEraWriteDone,
-  onDirectVariableWriteDone,
-  onEraVariableWriteDone,
-  onEventRoundStart,
-  onEventRoundSettled,
-}: UseEventListenersOptions) {
+export function useEventListeners(options: UseEventListenersOptions) {
   const lastKnownChatIdRef = useRef(readCurrentChatId());
+  const activeEventRoundRef = useRef<{ roundId: string; chatId: string } | null>(null);
+  const deferredGameRefreshRef = useRef(false);
+  const callbacksRef = useRef(options);
+  callbacksRef.current = options;
 
   useEffect(() => {
     eventLogger.log('🎧 注册消息事件监听器');
@@ -115,25 +107,23 @@ export function useEventListeners({
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
     let rawEraCompletionTimer: ReturnType<typeof setTimeout> | null = null;
     let pendingRawEraSignature: string | null = null;
-    let activeEventRound: { roundId: string; chatId: string } | null = null;
-    let deferredGameRefresh = false;
 
     // 在一个回合的 ERA 与事件脚本都确认之前，不把“新地点 + 旧后续线索”
     // 作为中间态刷新进卷轴。只缓冲 UI 投影，不修改 stat_data 或伪造参与事件。
     const refreshGameState = () => {
-      if (activeEventRound) {
-        deferredGameRefresh = true;
+      if (activeEventRoundRef.current) {
+        deferredGameRefreshRef.current = true;
         return;
       }
       const newData = readGameDataPure();
       if (newData) {
-        updateGameState(newData);
+        callbacksRef.current.updateGameState(newData);
       }
     };
 
     const scheduleRefresh = (delay = 0) => {
-      if (activeEventRound) {
-        deferredGameRefresh = true;
+      if (activeEventRoundRef.current) {
+        deferredGameRefreshRef.current = true;
         return;
       }
       if (refreshTimer) {
@@ -146,17 +136,29 @@ export function useEventListeners({
     };
 
     const releaseDeferredRefresh = () => {
-      activeEventRound = null;
-      if (deferredGameRefresh) {
-        deferredGameRefresh = false;
+      activeEventRoundRef.current = null;
+      if (deferredGameRefreshRef.current) {
+        deferredGameRefreshRef.current = false;
         scheduleRefresh();
       }
     };
 
-    const isMatchingEventRound = (detail: { roundId?: unknown; chatId?: unknown }) =>
-      activeEventRound !== null &&
-      detail?.roundId === activeEventRound.roundId &&
-      (!detail.chatId || detail.chatId === activeEventRound.chatId);
+    const isMatchingEventRound = (detail: { roundId?: unknown; chatId?: unknown }) => {
+      const currentRound = activeEventRoundRef.current;
+      if (!currentRound || detail?.roundId !== currentRound.roundId) {
+        return false;
+      }
+      const normalizedDetailChatId = normalizeChatId(detail?.chatId);
+      if (normalizedDetailChatId !== UNKNOWN_CHAT_ID) {
+        if (currentRound.chatId && currentRound.chatId !== UNKNOWN_CHAT_ID && normalizedDetailChatId !== currentRound.chatId) {
+          return false;
+        }
+        if (lastKnownChatIdRef.current !== UNKNOWN_CHAT_ID && normalizedDetailChatId !== lastKnownChatIdRef.current) {
+          return false;
+        }
+      }
+      return true;
+    };
 
     const scheduleCompletionForHint = (reason: string, refreshHint: DirectVariableWriteRefreshHint) => {
       if (refreshHint === 'none' || refreshHint === 'event-state') {
@@ -198,21 +200,21 @@ export function useEventListeners({
         const maintext = lastContent;
         const options = parseOptions(lastContent);
 
-        setCurrentMaintext(maintext);
-        setCurrentOptions(options);
+        callbacksRef.current.setCurrentMaintext(maintext);
+        callbacksRef.current.setCurrentOptions(options);
         eventLogger.log('✅ 前端状态已更新');
       } else {
         eventLogger.warn('⚠️ 没有消息内容，跳过更新');
       }
 
       const messageId = Number.isInteger(eventData) ? Number(eventData) : undefined;
-      onMessageBoundary?.(messageId, boundaryReason);
+      callbacksRef.current.onMessageBoundary?.(messageId, boundaryReason);
     };
 
     const handleWriteDone = (detail?: unknown) => {
       eventLogger.log('[era:writeDone] 检测到变量写入完成，调度纯读刷新');
       variableTraceLogger.log('[useEventListeners] 收到 era:writeDone', detail ?? null);
-      onEraWriteDone?.(detail);
+      callbacksRef.current.onEraWriteDone?.(detail);
       // sourced 完成事件通常紧随 raw writeDone 发出。将 raw 的补全延后一个宏任务，
       // 让 sourced 事件可以取消它，避免同一次 ERA 写入触发两次 fullScan。
       scheduleRawEraCompletion(detail);
@@ -221,7 +223,7 @@ export function useEventListeners({
     const handleDirectWriteDone = (detail?: unknown) => {
       eventLogger.log(`[${DIRECT_VARIABLE_WRITE_DONE_EVENT}] 检测到 direct 变量写入完成，调度纯读刷新`);
       variableTraceLogger.log(`[useEventListeners] 收到 ${DIRECT_VARIABLE_WRITE_DONE_EVENT}`, detail ?? null);
-      onDirectVariableWriteDone?.(detail);
+      callbacksRef.current.onDirectVariableWriteDone?.(detail);
       const refreshHint = normalizeRefreshHint(detail);
       scheduleCompletionForHint('direct-write-done', refreshHint);
       if (refreshHint !== 'none') {
@@ -232,7 +234,7 @@ export function useEventListeners({
     const handleEraVariableWriteDone = (detail?: unknown) => {
       eventLogger.log(`[${ERA_VARIABLE_WRITE_DONE_EVENT}] 检测到带来源的 ERA 变量写入完成，调度纯读刷新`);
       variableTraceLogger.log(`[useEventListeners] 收到 ${ERA_VARIABLE_WRITE_DONE_EVENT}`, detail ?? null);
-      onEraVariableWriteDone?.(detail);
+      callbacksRef.current.onEraVariableWriteDone?.(detail);
       const refreshHint = normalizeRefreshHint(detail);
       const sourcedSignature = getEraWriteSignature(detail);
       if (
@@ -256,7 +258,7 @@ export function useEventListeners({
 
     eventLogger.log('注册 MESSAGE_SENT 监听器...');
     const messageSentListener = eventOn(tavern_events.MESSAGE_SENT, messageId => {
-      onMessageSent?.(messageId);
+      callbacksRef.current.onMessageSent?.(messageId);
     });
     eventLogger.log('注册 MESSAGE_RECEIVED 监听器...');
     const messageReceivedListener = eventOn(tavern_events.MESSAGE_RECEIVED, eventData =>
@@ -284,14 +286,14 @@ export function useEventListeners({
 
       if (didKnownChatChange) {
         // 历史分叉或切换聊天时，旧聊天的 roundId 不能阻塞新聊天的 UI 投影。
-        activeEventRound = null;
-        deferredGameRefresh = false;
+        activeEventRoundRef.current = null;
+        deferredGameRefreshRef.current = false;
         if (refreshTimer) {
           clearTimeout(refreshTimer);
           refreshTimer = null;
         }
         eventLogger.log(`[CHAT_CHANGED] 聊天已切换: ${previousChatId} -> ${nextChatId}`);
-        onChatChanged?.();
+        callbacksRef.current.onChatChanged?.();
       } else {
         eventLogger.log(`[CHAT_CHANGED] 聊天未切换，保留当前回合追踪: ${previousChatId}`);
       }
@@ -304,12 +306,12 @@ export function useEventListeners({
       phase?: string; roundId?: string; chatId?: string;
     }) => {
       if (detail?.phase === 'start' && detail.roundId) {
-        activeEventRound = { roundId: detail.roundId, chatId: detail.chatId || '' };
-        onEventRoundStart?.({ roundId: detail.roundId, chatId: detail.chatId });
+        activeEventRoundRef.current = { roundId: detail.roundId, chatId: detail.chatId || '' };
+        callbacksRef.current.onEventRoundStart?.({ roundId: detail.roundId, chatId: detail.chatId });
         if (refreshTimer) {
           clearTimeout(refreshTimer);
           refreshTimer = null;
-          deferredGameRefresh = true;
+          deferredGameRefreshRef.current = true;
         }
       } else if (detail?.phase === 'finish' && isMatchingEventRound(detail)) {
         releaseDeferredRefresh();
@@ -317,17 +319,25 @@ export function useEventListeners({
     });
     const eventTurnSettledListener = eventOn('wuxia:turn-events-settled', (detail: WuxiaTurnEventSettlement) => {
       if (isMatchingEventRound(detail)) {
-        onEventRoundSettled?.(detail);
+        callbacksRef.current.onEventRoundSettled?.(detail);
         // 无论确认成功或失败，都只在事件检查结束/失败后统一读取真实状态。
-        deferredGameRefresh = true;
+        deferredGameRefreshRef.current = true;
         releaseDeferredRefresh();
       }
     });
-    const eventAdmissionConfirmedListener = eventOn('wuxia:event-admission-confirmed', () => {
+    const eventAdmissionConfirmedListener = eventOn('wuxia:event-admission-confirmed', (detail?: { chatId?: unknown }) => {
+      const normalizedDetailChatId = normalizeChatId(detail?.chatId);
+      if (
+        normalizedDetailChatId !== UNKNOWN_CHAT_ID &&
+        lastKnownChatIdRef.current !== UNKNOWN_CHAT_ID &&
+        normalizedDetailChatId !== lastKnownChatIdRef.current
+      ) {
+        return;
+      }
       // 这一信号只能在事务 + stat_data 回读确认后由事件脚本发送。
       // 允许它越过本回合的一般刷新缓冲，让卷轴和“进入事件”弹窗同一轮展示。
       const committedData = readGameDataPure();
-      if (committedData) updateGameState(committedData);
+      if (committedData) callbacksRef.current.updateGameState(committedData);
     });
     eventLogger.log('注册 era:writeDone 监听器...');
     const writeDoneListener = eventOn('era:writeDone', handleWriteDone);
@@ -369,17 +379,5 @@ export function useEventListeners({
         currentChatId: lastKnownChatIdRef.current,
       });
     };
-  }, [
-    updateGameState,
-    setCurrentMaintext,
-    setCurrentOptions,
-    onMessageSent,
-    onMessageBoundary,
-    onChatChanged,
-    onEraWriteDone,
-    onDirectVariableWriteDone,
-    onEraVariableWriteDone,
-    onEventRoundStart,
-    onEventRoundSettled,
-  ]);
+  }, []);
 }
