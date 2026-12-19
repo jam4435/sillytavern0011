@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const sourcePath = path.resolve('plans/武侠角色功法审计/门派功法谱系.json');
-const raw = JSON.parse(fs.readFileSync(sourcePath, 'utf8'));
+const __filename = fileURLToPath(import.meta.url);
+const DEFAULT_SOURCE_PATH = path.resolve('plans/武侠角色功法审计/门派功法谱系.json');
+const DEFAULT_TARGET_PATH = path.resolve('src/武侠/data/sects.json');
 
 // 17 大势力世界观配置（四大子类、驻地地点、入门门槛、代表掌舵人）
 const FACTION_METAS = {
@@ -127,61 +129,128 @@ const FACTION_METAS = {
   },
 };
 
-// 构造 sects.json
-const sects = raw.门派列表.map(m => {
-  const meta = FACTION_METAS[m.门派] || {
-    体系类型: m.体系类型 === '军旅' ? '行伍' : m.体系类型 === '帮会' ? '帮会' : m.体系类型.includes('家传') || m.体系类型.includes('庄门') ? '世家' : '宗门',
-    主峰驻地: '大宋/终南山/重阳宫',
-    掌舵人: m.人物映射边界.filter(p => p.关系类型.includes('掌') || p.关系类型.includes('主') || p.关系类型.includes('尊')).map(p => p.角色).slice(0, 3),
-    入门门槛: { 最低境界: '无', 属性要求: {} },
-    特色描述: m.设计定位,
+export function planSectsBuild(options = {}) {
+  const sourcePath = path.resolve(options.sourcePath || DEFAULT_SOURCE_PATH);
+  const targetPath = path.resolve(options.targetPath || DEFAULT_TARGET_PATH);
+  const allowShrink = Boolean(options.allowShrink);
+  const raw = JSON.parse(fs.readFileSync(sourcePath, 'utf8'));
+
+  // 构造 sects.json
+  const sects = (raw.门派列表 || []).map(m => {
+    const meta = FACTION_METAS[m.门派] || {
+      体系类型: m.体系类型 === '军旅' ? '行伍' : m.体系类型 === '帮会' ? '帮会' : m.体系类型.includes('家传') || m.体系类型.includes('庄门') ? '世家' : '宗门',
+      主峰驻地: '大宋/终南山/重阳宫',
+      掌舵人: m.人物映射边界.filter(p => p.关系类型.includes('掌') || p.关系类型.includes('主') || p.关系类型.includes('尊')).map(p => p.角色).slice(0, 3),
+      入门门槛: { 最低境界: '无', 属性要求: {} },
+      特色描述: m.设计定位,
+    };
+
+    const martialNodes = m.传承节点.map(n => ({
+      节点ID: n.节点ID,
+      功法: n.功法,
+      传承层级: n.传承层级,
+      分支: n.分支,
+      是否共通: Boolean(n.是否共通),
+      前置节点: (n.前置节点 || []).map(p => ({
+        节点ID: p.节点ID,
+        最低掌握程度: p.最低掌握程度,
+        关系: p.关系,
+      })),
+      学习限制: {
+        最低传承资格: n.学习限制?.最低传承资格 || '门内通传',
+        最低境界: n.学习限制?.最低境界 || '无',
+        属性门槛: n.学习限制?.属性门槛 || {},
+        特别条件: n.学习限制?.特别条件 || [],
+      },
+    }));
+
+    return {
+      门派ID: m.门派ID,
+      门派名称: m.门派,
+      门派别名: m.门派别名 || [],
+      体系类型: meta.体系类型,
+      主峰驻地: meta.主峰驻地,
+      掌舵人: meta.掌舵人,
+      设计定位: m.设计定位,
+      特色描述: meta.特色描述,
+      入门门槛: meta.入门门槛,
+      人物映射边界: m.人物映射边界.map(p => ({
+        角色: p.角色,
+        关系类型: p.关系类型,
+        最高可分配层级: p.最高可分配层级,
+      })),
+      武学传承树: martialNodes,
+    };
+  });
+
+  const output = {
+    version: 1,
+    totalSects: sects.length,
+    sects,
   };
 
-  // 整理传承武学节点
-  const martialNodes = m.传承节点.map(n => ({
-    节点ID: n.节点ID,
-    功法: n.功法,
-    传承层级: n.传承层级, // '入门' | '基础' | '进阶' | '核心' | '镇派'
-    分支: n.分支,
-    是否共通: Boolean(n.是否共通),
-    前置节点: (n.前置节点 || []).map(p => ({
-      节点ID: p.节点ID,
-      最低掌握程度: p.最低掌握程度,
-      关系: p.关系,
-    })),
-    学习限制: {
-      最低传承资格: n.学习限制?.最低传承资格 || '门内通传',
-      最低境界: n.学习限制?.最低境界 || '无',
-      属性门槛: n.学习限制?.属性门槛 || {},
-      特别条件: n.学习限制?.特别条件 || [],
-    },
-  }));
+  let existingSects = [];
+  if (fs.existsSync(targetPath)) {
+    const existing = JSON.parse(fs.readFileSync(targetPath, 'utf8'));
+    existingSects = Array.isArray(existing?.sects) ? existing.sects : [];
+  }
+
+  const existingNames = new Set(existingSects.map(item => item.门派名称));
+  const nextNames = new Set(sects.map(item => item.门派名称));
+  const addedSects = [...nextNames].filter(name => !existingNames.has(name));
+  const removedSects = [...existingNames].filter(name => !nextNames.has(name));
+  const existingNodeCount = existingSects.reduce((sum, item) => sum + (item.武学传承树?.length || 0), 0);
+  const nextNodeCount = sects.reduce((sum, item) => sum + (item.武学传承树?.length || 0), 0);
+
+  const guardErrors = [];
+  if (!allowShrink && existingSects.length > 0 && sects.length < existingSects.length) {
+    guardErrors.push(
+      `防回退保护拦截：目标 sects.json 现有 ${existingSects.length} 个势力（${existingNodeCount} 节点），源快照仅有 ${sects.length} 个势力（${nextNodeCount} 节点），将丢失 ${removedSects.length} 个势力（${removedSects.join('、')}）。请先更新源数据，或显式传入 --allow-shrink。`,
+    );
+  } else if (!allowShrink && removedSects.length > 0) {
+    guardErrors.push(`防回退保护拦截：将删除现有势力 ${removedSects.join('、')}。确认请显式传入 --allow-shrink。`);
+  }
 
   return {
-    门派ID: m.门派ID,
-    门派名称: m.门派,
-    门派别名: m.门派别名 || [],
-    体系类型: meta.体系类型,
-    主峰驻地: meta.主峰驻地,
-    掌舵人: meta.掌舵人,
-    设计定位: m.设计定位,
-    特色描述: meta.特色描述,
-    入门门槛: meta.入门门槛,
-    人物映射边界: m.人物映射边界.map(p => ({
-      角色: p.角色,
-      关系类型: p.关系类型,
-      最高可分配层级: p.最高可分配层级,
-    })),
-    武学传承树: martialNodes,
+    sourcePath,
+    targetPath,
+    output,
+    existingCount: existingSects.length,
+    existingNodeCount,
+    nextCount: sects.length,
+    nextNodeCount,
+    diff: { addedSects, removedSects },
+    guardErrors,
   };
-});
+}
 
-const output = {
-  version: 1,
-  totalSects: sects.length,
-  sects,
-};
+export function runBuildSectsData(options = {}) {
+  const dryRun = Boolean(options.dryRun);
+  const plan = planSectsBuild(options);
+  console.log(
+    `📊 sects.json 预览${dryRun ? '（DRY-RUN）' : ''}：原 ${plan.existingCount} 势力/${plan.existingNodeCount} 节点 -> 新 ${plan.nextCount} 势力/${plan.nextNodeCount} 节点 | 新增 ${plan.diff.addedSects.length} | 删除 ${plan.diff.removedSects.length}`,
+  );
+  if (plan.guardErrors.length > 0) {
+    console.error('❌ 防回退保护未通过，已拒绝覆盖 sects.json：');
+    plan.guardErrors.forEach(err => console.error(`   - ${err}`));
+    if (!dryRun) {
+      throw new Error(plan.guardErrors.join('；'));
+    }
+    return plan;
+  }
+  if (dryRun) {
+    console.log('✅ DRY-RUN 校验通过，未写入文件。');
+    return plan;
+  }
+  fs.writeFileSync(plan.targetPath, JSON.stringify(plan.output, null, 2), 'utf8');
+  console.log(`成功生成 sects.json，包含 ${plan.nextCount} 个势力与全部武学节点！输出至: ${plan.targetPath}`);
+  return plan;
+}
 
-const targetPath = path.resolve('src/武侠/data/sects.json');
-fs.writeFileSync(targetPath, JSON.stringify(output, null, 2), 'utf8');
-console.log(`成功生成 sects.json，包含 ${sects.length} 个势力与全部武学节点！输出至: ${targetPath}`);
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  const args = new Set(process.argv.slice(2));
+  runBuildSectsData({
+    dryRun: args.has('--dry-run'),
+    allowShrink: args.has('--allow-shrink'),
+  });
+}

@@ -41,17 +41,28 @@ const FOLDER_DEFS = [
   { id: 'folder_qiyu', name: '奇遇' },
 ];
 
-// 系统固定条目配置
+// 系统固定条目配置（作为新增时的兜底；若 index.yaml 已有该条目，优先保留原配置）
 const SYSTEM_ENTRY_CONFIGS = {
-  变量指导: {
+  对话摘要指令: {
+    uid: 130112,
     enabled: false,
     strategy: { 类型: '蓝灯' },
-    position: { 类型: '指定深度', 角色: '系统', 深度: 0, 顺序: 4 },
+    position: { 类型: '指定深度', 角色: '系统', 深度: 0, 顺序: 6 },
     probability: 100,
     recursion: { 不可被其他条目激活: false, 不可激活其他条目: false },
-    file: '世界书\\变量指导',
+    file: '世界书\\对话摘要指令',
+  },
+  记忆区: {
+    uid: 130113,
+    enabled: true,
+    strategy: { 类型: '蓝灯' },
+    position: { 类型: '指定深度', 角色: '系统', 深度: 999, 顺序: 0 },
+    probability: 100,
+    recursion: { 不可被其他条目激活: false, 不可激活其他条目: false },
+    file: '世界书\\记忆区',
   },
   输出提示词: {
+    uid: 876815,
     enabled: true,
     strategy: { 类型: '蓝灯' },
     position: { 类型: '指定深度', 角色: '系统', 深度: 0, 顺序: 3 },
@@ -60,14 +71,16 @@ const SYSTEM_ENTRY_CONFIGS = {
     file: '世界书\\输出提示词',
   },
   战斗骰子: {
+    uid: 257626,
     enabled: true,
     strategy: { 类型: '蓝灯' },
-    position: { 类型: '指定深度', 角色: '系统', 深度: 4, 顺序: 0 },
+    position: { 类型: '指定深度', 角色: '系统', 深度: 4, 顺序: 3 },
     probability: 100,
     recursion: { 不可被其他条目激活: false, 不可激活其他条目: false },
     file: '世界书\\战斗骰子',
   },
   cot: {
+    uid: 947589,
     enabled: true,
     strategy: { 类型: '蓝灯' },
     position: { 类型: '指定深度', 角色: '系统', 深度: 0, 顺序: 5 },
@@ -76,6 +89,7 @@ const SYSTEM_ENTRY_CONFIGS = {
     file: '世界书\\cot',
   },
   世界背景: {
+    uid: 758050,
     enabled: true,
     strategy: { 类型: '蓝灯' },
     position: { 类型: '角色定义之前', 顺序: 0 },
@@ -83,11 +97,43 @@ const SYSTEM_ENTRY_CONFIGS = {
     recursion: { 不可被其他条目激活: false, 不可激活其他条目: false },
     file: '世界书\\世界背景',
   },
+  金庸文风: {
+    uid: 999985,
+    enabled: true,
+    strategy: { 类型: '蓝灯' },
+    position: { 类型: '指定深度', 角色: '系统', 深度: 4, 顺序: 1 },
+    probability: 100,
+    recursion: { 不可被其他条目激活: false, 不可激活其他条目: false },
+    file: '金庸群侠传1\\金庸文风',
+  },
 };
 
-const SYSTEM_TOP_NAMES = ['变量指导', '输出提示词'];
-const SYSTEM_BOTTOM_NAMES = ['战斗骰子', 'cot', '__WI_META_FOLDERS__', '世界背景'];
+const SYSTEM_TOP_NAMES = ['对话摘要指令', '记忆区', '输出提示词'];
+const SYSTEM_BOTTOM_NAMES = ['战斗骰子', 'cot', '__WI_META_FOLDERS__', '世界背景', '金庸文风'];
 const ALL_SYSTEM_NAMES = new Set([...SYSTEM_TOP_NAMES, ...SYSTEM_BOTTOM_NAMES]);
+
+function resolveEntryFileExists(worldBookDir, relFile) {
+  if (!relFile || typeof relFile !== 'string') return false;
+  const normalized = relFile.replace(/\\/g, path.sep);
+  const base = path.join(worldBookDir, normalized);
+  return ['.txt', '.yaml', '.json', ''].some(ext => fs.existsSync(base + ext));
+}
+
+function buildSystemEntry(name, existing, existingUidSet) {
+  const config = SYSTEM_ENTRY_CONFIGS[name];
+  const uid = existing?.uid || config.uid || generateUniqueUid(name, existingUidSet);
+  existingUidSet.add(uid);
+  return {
+    名称: name,
+    uid,
+    启用: existing?.启用 ?? config.enabled,
+    激活策略: existing?.激活策略 || config.strategy,
+    插入位置: existing?.插入位置 || config.position,
+    激活概率: existing?.激活概率 ?? config.probability,
+    递归: existing?.递归 || config.recursion,
+    文件: existing?.文件 || config.file,
+  };
+}
 
 // 生成唯一的 6 位数字 UID
 function generateUniqueUid(name, existingUidSet) {
@@ -122,42 +168,27 @@ function getEntrySortWeight(name) {
   return { group, subGroup: isDebut ? 2 : 1, name };
 }
 
-export function syncWorldbook() {
-  console.log('==============================================');
-  console.log('🚀 开始执行世界书索引与文件夹关系自动同步...');
-  console.log('==============================================\n');
+export function planWorldbookSync(options = {}) {
+  const worldBookDir = options.worldBookDir || WORLD_BOOK_DIR;
+  const entriesDir = options.entriesDir || path.join(worldBookDir, '世界书');
+  const indexYamlPath = options.indexYamlPath || path.join(worldBookDir, 'index.yaml');
+  const allowShrink = Boolean(options.allowShrink);
 
-  // 1. 扫描文件目录
-  if (!fs.existsSync(ENTRIES_DIR)) {
-    throw new Error(`未找到条目目录: ${ENTRIES_DIR}`);
+  if (!fs.existsSync(entriesDir)) {
+    throw new Error(`未找到条目目录: ${entriesDir}`);
   }
 
-  const allDirFiles = fs.readdirSync(ENTRIES_DIR);
-  console.log(`📁 扫描到目录文件共 ${allDirFiles.length} 个`);
-
-  // 规范化所有事件 YAML 文件为标准 JSON 格式
-  let normalizedCount = 0;
+  const allDirFiles = fs.readdirSync(entriesDir);
+  const nonJsonYamlFiles = [];
   for (const fileName of allDirFiles) {
     if (!fileName.endsWith('.yaml')) continue;
     const baseName = fileName.replace(/\.yaml$/, '');
-    if (baseName === '世界背景' || baseName.startsWith(FACTION_PREFIX)) continue; // 静态 lore 保留原文本
-
-    const filePath = path.join(ENTRIES_DIR, fileName);
+    if (baseName === '世界背景' || baseName.startsWith(FACTION_PREFIX)) continue;
+    const filePath = path.join(entriesDir, fileName);
     const rawContent = fs.readFileSync(filePath, 'utf-8').trim();
     if (!rawContent.startsWith('{')) {
-      try {
-        const parsed = parseYaml(rawContent);
-        if (parsed && typeof parsed === 'object') {
-          fs.writeFileSync(filePath, JSON.stringify(parsed, null, 2) + '\n', 'utf-8');
-          normalizedCount++;
-        }
-      } catch (err) {
-        console.warn(`⚠️ 无法规范化文件 ${fileName}:`, err.message);
-      }
+      nonJsonYamlFiles.push(fileName);
     }
-  }
-  if (normalizedCount > 0) {
-    console.log(`✨ 成功将 ${normalizedCount} 个事件 YAML 文件规范化为标准 JSON 格式`);
   }
 
   // 2. 读取现有 index.yaml
@@ -167,8 +198,8 @@ export function syncWorldbook() {
   const existingUidSet = new Set();
   let folderMetaUid = 90282;
 
-  if (fs.existsSync(INDEX_YAML_PATH)) {
-    const rawIndex = fs.readFileSync(INDEX_YAML_PATH, 'utf-8');
+  if (fs.existsSync(indexYamlPath)) {
+    const rawIndex = fs.readFileSync(indexYamlPath, 'utf-8');
     existingIndex = parseYaml(rawIndex) || { 条目: [] };
     for (const item of existingIndex.条目 || []) {
       existingEntriesByName.set(item.名称, item);
@@ -198,8 +229,6 @@ export function syncWorldbook() {
   }
 
   validFactionNames.sort((a, b) => a.localeCompare(b, 'zh-CN'));
-
-  // 排序事件条目：射雕 -> 神雕 -> 天龙 -> 奇遇
   validEventNames.sort((a, b) => {
     const wa = getEntrySortWeight(a);
     const wb = getEntrySortWeight(b);
@@ -208,34 +237,16 @@ export function syncWorldbook() {
     return a.localeCompare(b, 'zh-CN');
   });
 
-  // 组装 entry 对象
   const finalEntries = [];
   const entryFolderMap = {};
-  const folderCounts = {
-    射雕: 0,
-    神雕: 0,
-    天龙: 0,
-    奇遇: 0,
-  };
+  const folderCounts = { 射雕: 0, 神雕: 0, 天龙: 0, 奇遇: 0 };
 
-  // 3.1 前置系统条目
+  // 3.1 前置系统条目（优先保留 index.yaml 原配置）
   for (const name of SYSTEM_TOP_NAMES) {
-    let uid = existingUidsByName.get(name) || (name === '变量指导' ? 130111 : 876815);
-    existingUidSet.add(uid);
-    const config = SYSTEM_ENTRY_CONFIGS[name];
-    finalEntries.push({
-      名称: name,
-      uid,
-      启用: config.enabled,
-      激活策略: config.strategy,
-      插入位置: config.position,
-      激活概率: config.probability,
-      递归: config.recursion,
-      文件: config.file,
-    });
+    finalEntries.push(buildSystemEntry(name, existingEntriesByName.get(name), existingUidSet));
   }
 
-  // 3.2 势力静态 lore：保留现有绿灯关键词与扫描深度
+  // 3.2 势力静态 lore：保留现有绿灯关键词、位置与扫描深度
   for (const name of validFactionNames) {
     let uid = existingUidsByName.get(name);
     if (!uid) {
@@ -259,7 +270,7 @@ export function syncWorldbook() {
       插入位置: existing?.插入位置 || { 类型: '角色定义之前', 顺序: 20 },
       激活概率: existing?.激活概率 ?? 100,
       递归: existing?.递归 || { 不可被其他条目激活: true, 不可激活其他条目: true },
-      文件: `世界书\\${name}`,
+      文件: existing?.文件 || `世界书\\${name}`,
     });
   }
 
@@ -310,21 +321,132 @@ export function syncWorldbook() {
         内容: folderMetaContent,
       });
     } else {
-      let uid = existingUidsByName.get(name) || (name === '战斗骰子' ? 950892 : name === 'cot' ? 519441 : 758050);
-      existingUidSet.add(uid);
-      const config = SYSTEM_ENTRY_CONFIGS[name];
-      finalEntries.push({
-        名称: name,
-        uid,
-        启用: config.enabled,
-        激活策略: config.strategy,
-        插入位置: config.position,
-        激活概率: config.probability,
-        递归: config.recursion,
-        文件: config.file,
-      });
+      finalEntries.push(buildSystemEntry(name, existingEntriesByName.get(name), existingUidSet));
     }
   }
+
+  // 3.5 保留未识别但引用文件仍存在的既有自定义条目，防止静默删丢
+  const plannedNames = new Set(finalEntries.map(entry => entry.名称));
+  for (const existing of existingIndex.条目 || []) {
+    if (plannedNames.has(existing.名称)) continue;
+    if (existing.文件 && resolveEntryFileExists(worldBookDir, existing.文件)) {
+      finalEntries.push(existing);
+      plannedNames.add(existing.名称);
+    }
+  }
+
+  // 4. 变更 diff 与防误写校验
+  const finalByName = new Map(finalEntries.map(entry => [entry.名称, entry]));
+  const removedNames = [];
+  const modifiedNames = [];
+  const addedNames = [];
+
+  for (const [name, oldEntry] of existingEntriesByName.entries()) {
+    const nextEntry = finalByName.get(name);
+    if (!nextEntry) {
+      removedNames.push(name);
+      continue;
+    }
+    if (JSON.stringify(oldEntry) !== JSON.stringify(nextEntry)) {
+      modifiedNames.push(name);
+    }
+  }
+  for (const name of finalByName.keys()) {
+    if (!existingEntriesByName.has(name)) {
+      addedNames.push(name);
+    }
+  }
+
+  const guardErrors = [];
+  for (const entry of finalEntries) {
+    if (entry.名称 === '__WI_META_FOLDERS__') continue;
+    if (entry.文件 && !resolveEntryFileExists(worldBookDir, entry.文件)) {
+      guardErrors.push(`条目「${entry.名称}」引用文件不存在: ${entry.文件}`);
+    }
+  }
+  const existingCount = (existingIndex.条目 || []).length;
+  if (!allowShrink && existingCount > 0 && finalEntries.length < existingCount) {
+    guardErrors.push(
+      `防缩减保护拦截：条目总数将从 ${existingCount} 降至 ${finalEntries.length}（将删除 ${removedNames.length} 条）。确认删除请显式传入 --allow-shrink。`,
+    );
+  }
+  const removedSystem = removedNames.filter(name => ALL_SYSTEM_NAMES.has(name));
+  if (!allowShrink && removedSystem.length > 0) {
+    guardErrors.push(`防误写保护拦截：将删除系统条目 ${removedSystem.join(', ')}。`);
+  }
+
+  return {
+    allDirFiles,
+    nonJsonYamlFiles,
+    finalEntries,
+    addedEntries,
+    validEventNames,
+    entryFolderMap,
+    folderCounts,
+    existingCount,
+    diff: {
+      added: addedNames,
+      removed: removedNames,
+      modified: modifiedNames,
+    },
+    guardErrors,
+  };
+}
+
+export function syncWorldbook(options = {}) {
+  const dryRun = Boolean(options.dryRun);
+  const allowShrink = Boolean(options.allowShrink);
+  const runBundle = Boolean(options.bundle);
+  const runGenerateAssets = Boolean(options.generateAssets);
+  const normalizeEventYaml = Boolean(options.normalizeEventYaml);
+  const worldBookDir = options.worldBookDir || WORLD_BOOK_DIR;
+  const entriesDir = options.entriesDir || path.join(worldBookDir, '世界书');
+  const indexYamlPath = options.indexYamlPath || path.join(worldBookDir, 'index.yaml');
+
+  console.log('==============================================');
+  console.log(`🚀 世界书索引同步${dryRun ? '（DRY-RUN 预览模式，不写入任何文件）' : ''}...`);
+  console.log('==============================================\n');
+
+  const plan = planWorldbookSync({ worldBookDir, entriesDir, indexYamlPath, allowShrink });
+  console.log(`📁 扫描到目录文件共 ${plan.allDirFiles.length} 个（非 JSON 格式事件 YAML: ${plan.nonJsonYamlFiles.length} 个）`);
+  console.log(`📊 变更预览：原 ${plan.existingCount} 条 -> 新 ${plan.finalEntries.length} 条 | 新增 ${plan.diff.added.length} | 删除 ${plan.diff.removed.length} | 配置变动 ${plan.diff.modified.length}`);
+  if (plan.diff.added.length > 0) console.log(`   + 新增: ${plan.diff.added.slice(0, 15).join(', ')}${plan.diff.added.length > 15 ? ' ...' : ''}`);
+  if (plan.diff.removed.length > 0) console.log(`   - 删除: ${plan.diff.removed.slice(0, 15).join(', ')}${plan.diff.removed.length > 15 ? ' ...' : ''}`);
+  if (plan.diff.modified.length > 0) console.log(`   ~ 变更: ${plan.diff.modified.slice(0, 15).join(', ')}${plan.diff.modified.length > 15 ? ' ...' : ''}`);
+
+  if (plan.guardErrors.length > 0) {
+    console.error('\n❌ 校验/防误写保护未通过，已拒绝写入：');
+    plan.guardErrors.forEach(err => console.error(`   - ${err}`));
+    if (!dryRun) {
+      throw new Error(plan.guardErrors.join('；'));
+    }
+    return plan;
+  }
+
+  if (dryRun) {
+    console.log('\n✅ DRY-RUN 校验通过，未修改任何文件。');
+    return plan;
+  }
+
+  if (normalizeEventYaml && plan.nonJsonYamlFiles.length > 0) {
+    let normalizedCount = 0;
+    for (const fileName of plan.nonJsonYamlFiles) {
+      const filePath = path.join(entriesDir, fileName);
+      const rawContent = fs.readFileSync(filePath, 'utf-8').trim();
+      try {
+        const parsed = parseYaml(rawContent);
+        if (parsed && typeof parsed === 'object') {
+          fs.writeFileSync(filePath, JSON.stringify(parsed, null, 2) + '\n', 'utf-8');
+          normalizedCount++;
+        }
+      } catch (err) {
+        console.warn(`⚠️ 无法规范化文件 ${fileName}:`, err.message);
+      }
+    }
+    console.log(`✨ 成功将 ${normalizedCount} 个事件 YAML 文件规范化为标准 JSON 格式`);
+  }
+
+  const { finalEntries, addedEntries, validEventNames, entryFolderMap, folderCounts } = plan;
 
   // 4. 写回 index.yaml
   const yamlHeader = `# yaml-language-server: $schema=https://testingcf.jsdelivr.net/gh/StageDog/tavern_sync/dist/schema/worldbook.zh.json\n锚点: {}\n\n条目:\n`;
@@ -352,8 +474,8 @@ export function syncWorldbook() {
     })
     .join('\n');
 
-  fs.writeFileSync(INDEX_YAML_PATH, yamlHeader + entriesYaml, 'utf-8');
-  console.log(`📝 已成功写回 ${INDEX_YAML_PATH}（总条目数: ${finalEntries.length}）`);
+  fs.writeFileSync(indexYamlPath, yamlHeader + entriesYaml, 'utf-8');
+  console.log(`📝 已成功写回 ${indexYamlPath}（总条目数: ${finalEntries.length}）`);
 
   if (addedEntries.length > 0) {
     console.log(`\n🆕 新注册条目 (${addedEntries.length} 个):`);
@@ -367,38 +489,57 @@ export function syncWorldbook() {
   console.log(`   - 奇遇: ${folderCounts.奇遇} 个条目`);
   console.log(`   - 映射覆盖率: 100% (${Object.keys(entryFolderMap).length}/${validEventNames.length})`);
 
-  // 5. 执行 tavern_sync bundle
-  console.log('\n📦 正在打包世界书导出文件...');
-  try {
-    const bundleOutput = execSync(`node tavern_sync.mjs bundle ${WORLD_BOOK_NAME}`, {
-      cwd: rootDir,
-      encoding: 'utf-8',
-    });
-    console.log(`   ${bundleOutput.trim()}`);
-  } catch (err) {
-    console.error('❌ 打包世界书失败:', err.message);
-    throw err;
+  // 5. 世界书打包与事件资产生成显式分离执行，防止静默触碰后端资产基线
+  if (runBundle) {
+    console.log('\n📦 正在打包世界书导出文件...');
+    try {
+      const bundleOutput = execSync(`node tavern_sync.mjs bundle ${WORLD_BOOK_NAME}`, {
+        cwd: rootDir,
+        encoding: 'utf-8',
+      });
+      console.log(`   ${bundleOutput.trim()}`);
+    } catch (err) {
+      console.error('❌ 打包世界书失败:', err.message);
+      throw err;
+    }
+  } else {
+    console.log('\nℹ️ 未传 --bundle，跳过 tavern_sync bundle（如需打包请显式附加 --bundle）。');
   }
 
-  // 6. 执行事件运行时资产生成
-  console.log('\n⚙️ 正在同步运行时事件资产...');
-  try {
-    const assetOutput = execSync(`node scripts/generate-wuxia-event-assets.mjs`, {
-      cwd: rootDir,
-      encoding: 'utf-8',
-    });
-    console.log(`   ${assetOutput.trim()}`);
-  } catch (err) {
-    console.error('❌ 生成事件资产失败:', err.message);
-    throw err;
+  if (runGenerateAssets) {
+    console.log('\n⚙️ 正在同步运行时事件资产...');
+    try {
+      const assetOutput = execSync(`node scripts/generate-wuxia-event-assets.mjs`, {
+        cwd: rootDir,
+        encoding: 'utf-8',
+      });
+      console.log(`   ${assetOutput.trim()}`);
+    } catch (err) {
+      console.error('❌ 生成事件资产失败:', err.message);
+      throw err;
+    }
+  } else {
+    console.log('ℹ️ 事件运行时资产由 generate-wuxia-event-assets.mjs 独立执行（默认不自动触发）。');
   }
 
   console.log('\n==============================================');
-  console.log('✅ 世界书同步全部完成！');
+  console.log('✅ 世界书索引同步完成！');
   console.log('==============================================');
+  return plan;
+}
+
+function parseCliArgs(argv) {
+  const args = new Set(argv);
+  return {
+    dryRun: args.has('--dry-run'),
+    allowShrink: args.has('--allow-shrink'),
+    bundle: args.has('--bundle'),
+    generateAssets: args.has('--generate-assets'),
+    normalizeEventYaml: args.has('--normalize-yaml'),
+  };
 }
 
 // 直接运行时执行
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  syncWorldbook();
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  syncWorldbook(parseCliArgs(process.argv.slice(2)));
 }
