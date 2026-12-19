@@ -229,4 +229,35 @@ describe('ChatInput history draft', () => {
     expect(onMessageChange).not.toHaveBeenCalled();
     expect(screen.getByRole('textbox', { name: '玩家行动' })).toHaveValue('');
   });
+
+  it('中文输入法组合态按 Enter 不误发消息', async () => {
+    const onSend = vi.fn(async () => 'ok');
+    render(<ChatInput onSend={onSend} />);
+    const input = screen.getByRole('textbox', { name: '玩家行动' });
+    fireEvent.change(input, { target: { value: '江湖夜雨' } });
+
+    await act(async () => {
+      fireEvent.keyDown(input, { key: 'Enter', shiftKey: false, isComposing: true });
+      fireEvent.keyDown(input, { key: 'Enter', shiftKey: false, keyCode: 229 });
+      await Promise.resolve();
+    });
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(input).toHaveValue('江湖夜雨');
+  });
+
+  it('发送返回空结果或抛错时保留玩家草稿供重试', async () => {
+    const onSend = vi.fn(async () => '');
+    render(<ChatInput onSend={onSend} />);
+    const input = screen.getByRole('textbox', { name: '玩家行动' });
+    fireEvent.change(input, { target: { value: '拔剑迎敌' } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '发送玩家行动' }));
+      await Promise.resolve();
+    });
+
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(input).toHaveValue('拔剑迎敌');
+  });
 });

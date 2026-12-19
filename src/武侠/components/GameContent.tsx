@@ -2,6 +2,7 @@ import { FilePenLine } from 'lucide-react';
 import React, { useEffect, useMemo, useRef } from 'react';
 import type { DisplaySettings } from '../utils/settingsManager';
 import { Icons } from './Icons';
+import { sanitizeDisplayHtml } from '../utils/htmlSanitizer';
 import { uiLogger } from '../utils/logger';
 
 interface GameContentProps {
@@ -11,6 +12,8 @@ interface GameContentProps {
   options: string[];
   /** 选项点击回调 */
   onSelectOption?: (option: string) => void;
+  /** 选项按钮是否禁用（例如 AI 生成中或历史同步期间） */
+  optionsDisabled?: boolean;
   /** 显示设置 */
   settings?: DisplaySettings;
   /** 新 assistant/swipe 提交键；变化时把新回复顶部滚入视野。 */
@@ -77,6 +80,7 @@ const GameContent: React.FC<GameContentProps> = ({
   maintext,
   options,
   onSelectOption,
+  optionsDisabled = false,
   settings,
   scrollCommitKey,
   onEditLatestReply,
@@ -158,7 +162,8 @@ const GameContent: React.FC<GameContentProps> = ({
           return `<div class="maintext-paragraph">${lines.join('<br />')}</div>`;
         })
         .join('');
-      return <div className="maintext-html" style={contentStyle} dangerouslySetInnerHTML={{ __html: htmlContent }} />;
+      const safeHtmlContent = sanitizeDisplayHtml(htmlContent);
+      return <div className="maintext-html" style={contentStyle} dangerouslySetInnerHTML={{ __html: safeHtmlContent }} />;
     } else {
       // 纯文本内容，按段落分割渲染（连续换行为段落分隔）
       const paragraphs = normalizedMaintext
@@ -250,10 +255,16 @@ const GameContent: React.FC<GameContentProps> = ({
               return (
                 <button
                   key={index}
-                  className="option-btn"
+                  type="button"
+                  className={`option-btn${optionsDisabled ? ' is-disabled' : ''}`}
+                  disabled={optionsDisabled}
+                  aria-disabled={optionsDisabled}
                   data-wuxia-automation="story-option"
                   data-wuxia-option-index={index}
-                  onClick={() => onSelectOption?.(option)}
+                  onClick={() => {
+                    if (optionsDisabled) return;
+                    onSelectOption?.(option);
+                  }}
                 >
                   {letter && <span className="option-letter">{letter}</span>}
                   <span className="option-text">{text || option}</span>

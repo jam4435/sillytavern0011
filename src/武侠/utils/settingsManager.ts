@@ -1383,13 +1383,6 @@ function getImportableTavernRegexes(regexes: TavernRegex[], originScope: RegexRu
     }));
 }
 
-function getImportableTavernRegexesFromScope(
-  scope: { type: 'global' } | { type: 'preset'; name: 'in_use' },
-  originScope: RegexRuleOriginScope,
-): RegexRule[] {
-  return getImportableTavernRegexes(getTavernRegexes(scope), originScope);
-}
-
 function getRawPresetRegexesFromInUsePreset(): TavernRegex[] {
   try {
     if (typeof getPreset !== 'function') {
@@ -2452,12 +2445,25 @@ export function imageToBase64(file: File): Promise<string> {
   });
 }
 
-/**
- * 生成 CSS 变量对象，用于应用设置到样式
- */
-export function generateCSSVariables(settings: DisplaySettings): Record<string, string> {
+const cssUrl = (url: string) => `url("${url}")`;
+
+const STATIC_SKIN_CSS_VARS: Record<string, string> = {
+  '--wuxia-ink-bg-image': cssUrl(inkWashBackgroundUrl),
+  '--wuxia-ink-panel-card-l': cssUrl(inkWashPanelCardLUrl),
+  '--wuxia-ink-panel-rect-lg': cssUrl(inkWashPanelRectLgUrl),
+  '--wuxia-ink-panel-rect-xl': cssUrl(inkWashPanelRectXlUrl),
+  '--wuxia-ink-panel-bar-md': cssUrl(inkWashPanelBarMdUrl),
+  '--wuxia-ink-brush-bar-md': cssUrl(inkWashBrushBarMdUrl),
+  '--wuxia-ink-circle-frame': cssUrl(inkWashCircleFrameInkUrl),
+  '--wuxia-ink-icon-circle': cssUrl(inkWashIconCircleInkUrl),
+  '--wuxia-ink-icon-square-dark': cssUrl(inkWashIconSquareDarkUrl),
+  '--wuxia-event-scroll-left': cssUrl(eventScrollLeftUrl),
+  '--wuxia-event-scroll-mid': cssUrl(eventScrollMidUrl),
+  '--wuxia-event-scroll-right': cssUrl(eventScrollRightUrl),
+};
+
+function generateDynamicCSSVariables(settings: DisplaySettings): Record<string, string> {
   const themeDefaults = THEME_APPEARANCE_DEFAULTS[settings.uiTheme];
-  const cssUrl = (url: string) => `url("${url}")`;
   const clampUnit = (value: number) => Math.min(1, Math.max(0, value));
   const buildOpacitySegments = (value: number, defaultValue: number) => {
     const safeDefault = Math.min(0.95, Math.max(0.05, defaultValue));
@@ -2490,34 +2496,39 @@ export function generateCSSVariables(settings: DisplaySettings): Record<string, 
     '--wuxia-modal-opacity-default': `${modalOpacity.defaultValue}`,
     '--wuxia-modal-opacity-low': `${modalOpacity.low}`,
     '--wuxia-modal-opacity-high': `${modalOpacity.high}`,
-    '--wuxia-ink-bg-image': cssUrl(inkWashBackgroundUrl),
-    '--wuxia-ink-panel-card-l': cssUrl(inkWashPanelCardLUrl),
-    '--wuxia-ink-panel-rect-lg': cssUrl(inkWashPanelRectLgUrl),
-    '--wuxia-ink-panel-rect-xl': cssUrl(inkWashPanelRectXlUrl),
-    '--wuxia-ink-panel-bar-md': cssUrl(inkWashPanelBarMdUrl),
-    '--wuxia-ink-brush-bar-md': cssUrl(inkWashBrushBarMdUrl),
-    '--wuxia-ink-circle-frame': cssUrl(inkWashCircleFrameInkUrl),
-    '--wuxia-ink-icon-circle': cssUrl(inkWashIconCircleInkUrl),
-    '--wuxia-ink-icon-square-dark': cssUrl(inkWashIconSquareDarkUrl),
-    '--wuxia-event-scroll-left': cssUrl(eventScrollLeftUrl),
-    '--wuxia-event-scroll-mid': cssUrl(eventScrollMidUrl),
-    '--wuxia-event-scroll-right': cssUrl(eventScrollRightUrl),
+  };
+}
+
+/**
+ * 生成 CSS 变量对象，用于应用设置到样式
+ */
+export function generateCSSVariables(settings: DisplaySettings): Record<string, string> {
+  return {
+    ...generateDynamicCSSVariables(settings),
+    ...STATIC_SKIN_CSS_VARS,
   };
 }
 
 /**
  * 应用设置到文档根元素
+ * 静态水墨皮肤 base64 变量仅在尚未挂载到 :root 时写入一次，避免滑块拖动反复重写 1.4MB CSS 变量。
  */
 export function applySettingsToDOM(settings: DisplaySettings): void {
   const root = document.documentElement;
-  const cssVars = generateCSSVariables(settings);
+  const dynamicVars = generateDynamicCSSVariables(settings);
 
   root.dataset.uiTheme = settings.uiTheme;
   root.style.colorScheme = settings.uiTheme === 'ink-wash' ? 'light' : 'dark';
 
-  Object.entries(cssVars).forEach(([key, value]) => {
+  Object.entries(dynamicVars).forEach(([key, value]) => {
     root.style.setProperty(key, value);
   });
+
+  if (!root.style.getPropertyValue('--wuxia-ink-bg-image')) {
+    Object.entries(STATIC_SKIN_CSS_VARS).forEach(([key, value]) => {
+      root.style.setProperty(key, value);
+    });
+  }
 }
 
 // =========================================

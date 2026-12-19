@@ -1,6 +1,8 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Icons } from './Icons';
 import { ActivePanel } from '../types';
+
+const openModalCloseStack: Array<() => void> = [];
 
 interface ModalProps {
   isOpen: boolean;
@@ -29,11 +31,43 @@ const Modal: React.FC<ModalProps> = ({
   showPaperTexture = true,
   showCloseButton = true,
 }) => {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!isOpen || !showCloseButton) return;
+
+    const closeHandler = () => onCloseRef.current();
+    openModalCloseStack.push(closeHandler);
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (openModalCloseStack[openModalCloseStack.length - 1] !== closeHandler) return;
+      event.preventDefault();
+      closeHandler();
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      const index = openModalCloseStack.lastIndexOf(closeHandler);
+      if (index >= 0) {
+        openModalCloseStack.splice(index, 1);
+      }
+    };
+  }, [isOpen, showCloseButton]);
+
   if (!isOpen) return null;
 
   return (
     <div className={`modal-overlay ${overlayClassName}`.trim()} onClick={onClose}>
-      <div className={`modal-box modal-${type.toLowerCase()} ${boxClassName}`.trim()} onClick={e => e.stopPropagation()}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        className={`modal-box modal-${type.toLowerCase()} ${boxClassName}`.trim()}
+        onClick={e => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="modal-header">
           <div className="modal-title-group">

@@ -85,3 +85,41 @@ describe('GameContent assistant reply autoscroll', () => {
     expect(onEditLatestReply).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('GameContent security & options busy state', () => {
+  it('正文 HTML 渲染自动净化危险脚本、事件属性并隔离全局 style', () => {
+    const { container } = render(
+      <GameContent
+        maintext={'<style>body { color: red; }</style><div onclick="alert(1)">招式凌厉</div><script>window.x=1</script>'}
+        options={[]}
+      />,
+    );
+
+    const htmlRoot = container.querySelector('.maintext-html');
+    expect(htmlRoot).not.toBeNull();
+    expect(htmlRoot?.innerHTML).not.toContain('<script');
+    expect(htmlRoot?.innerHTML).not.toContain('onclick');
+    expect(htmlRoot?.innerHTML).toContain('.maintext-html {');
+    expect(htmlRoot?.textContent).toContain('招式凌厉');
+  });
+
+  it('optionsDisabled 为 true 时禁用所有剧情选项按钮且拦截点击', () => {
+    const onSelectOption = vi.fn();
+    render(
+      <GameContent
+        maintext="山雨欲来"
+        options={['A. 拔剑相向', 'B. 拱手退让']}
+        onSelectOption={onSelectOption}
+        optionsDisabled
+      />,
+    );
+
+    const buttons = screen.getAllByRole('button');
+    expect(buttons).toHaveLength(2);
+    buttons.forEach(btn => {
+      expect(btn).toBeDisabled();
+      fireEvent.click(btn);
+    });
+    expect(onSelectOption).not.toHaveBeenCalled();
+  });
+});

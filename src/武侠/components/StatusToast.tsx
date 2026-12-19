@@ -31,16 +31,16 @@ const StatusToast: React.FC<StatusToastProps> = ({
     if (state.status !== 'idle') {
       setIsVisible(true);
       setIsExiting(false);
-    } else {
-      // 先触发退出动画
-      setIsExiting(true);
-      // 动画结束后隐藏
-      const timer = setTimeout(() => {
-        setIsVisible(false);
-        setIsExiting(false);
-      }, 300);
-      return () => clearTimeout(timer);
+      return;
     }
+    // 先触发退出动画
+    setIsExiting(true);
+    // 动画结束后隐藏
+    const timer = setTimeout(() => {
+      setIsVisible(false);
+      setIsExiting(false);
+    }, 300);
+    return () => clearTimeout(timer);
   }, [state.status]);
 
   // 错误消息自动隐藏
@@ -51,6 +51,7 @@ const StatusToast: React.FC<StatusToastProps> = ({
       }, autoHideDelay);
       return () => clearTimeout(timer);
     }
+    return undefined;
   }, [state.status, autoHideDelay, onDismiss]);
 
   // 如果不可见，不渲染任何内容

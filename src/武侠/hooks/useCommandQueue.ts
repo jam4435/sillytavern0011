@@ -3,8 +3,8 @@
  * 管理待发送的指令队列
  */
 
-import { useState, useCallback } from 'react';
-import { PendingCommand, CommandType, GameEvent } from '../types';
+import { useState, useCallback, useRef } from 'react';
+import { PendingCommand, CommandType } from '../types';
 import {
   decrementStatusEffectTurns,
   removePermanentAttributeModifier,
@@ -19,6 +19,8 @@ import { syncPlayerAttributesFromVariables } from '../utils/variableReader';
 
 export function useCommandQueue() {
   const [commands, setCommands] = useState<PendingCommand[]>([]);
+  const [cancellingCommandIds, setCancellingCommandIds] = useState<string[]>([]);
+  const pendingCancelIdsRef = useRef<Set<string>>(new Set());
 
   /** 设置唯一的地图移动指令；新目标会替换旧目标。 */
   const setTravelCommand = useCallback((location: string, origin: string) => {
@@ -85,38 +87,50 @@ export function useCommandQueue() {
    */
   const cancelCommand = useCallback(
     async (commandId: string) => {
+      if (pendingCancelIdsRef.current.has(commandId)) {
+        uiLogger.warn('[useCommandQueue] 指令正在取消中，忽略重复点击:', commandId);
+        return;
+      }
+
       const command = commands.find(cmd => cmd.id === commandId);
       if (!command) {
         uiLogger.warn('[useCommandQueue] 未找到指令:', commandId);
         return;
       }
 
-      if (command.type === 'USE_ITEM' && command.data.itemName) {
-        if (command.data.martialArtLearnRollback) {
-          await undoLearnMartialArtFromSecret(command.data.martialArtLearnRollback);
-        } else if (command.data.equipmentRollback) {
-          await restoreEquipmentState(command.data.equipmentRollback);
-        } else if (command.data.originalItem) {
-          await restoreItemCount(command.data.itemName, command.data.originalItem);
-        } else if (command.data.originalCount !== undefined) {
-          await restoreItemCount(command.data.itemName, command.data.originalCount);
+      pendingCancelIdsRef.current.add(commandId);
+      setCancellingCommandIds(Array.from(pendingCancelIdsRef.current));
+      try {
+        if (command.type === 'USE_ITEM' && command.data.itemName) {
+          if (command.data.martialArtLearnRollback) {
+            await undoLearnMartialArtFromSecret(command.data.martialArtLearnRollback);
+          } else if (command.data.equipmentRollback) {
+            await restoreEquipmentState(command.data.equipmentRollback);
+          } else if (command.data.originalItem) {
+            await restoreItemCount(command.data.itemName, command.data.originalItem);
+          } else if (command.data.originalCount !== undefined) {
+            await restoreItemCount(command.data.itemName, command.data.originalCount);
+          }
+          if (command.data.statusEffectId) {
+            await removeStatusEffect(command.data.statusEffectId);
+          }
+          if (command.data.permanentModifierId) {
+            await removePermanentAttributeModifier(command.data.permanentModifierId);
+          }
+          if (command.data.resourceDeltas) {
+            await undoResourceDeltas(command.data.resourceDeltas);
+          }
+          await syncPlayerAttributesFromVariables();
+          uiLogger.log('[useCommandQueue] 恢复物品使用:', command.data.itemName);
         }
-        if (command.data.statusEffectId) {
-          await removeStatusEffect(command.data.statusEffectId);
-        }
-        if (command.data.permanentModifierId) {
-          await removePermanentAttributeModifier(command.data.permanentModifierId);
-        }
-        if (command.data.resourceDeltas) {
-          await undoResourceDeltas(command.data.resourceDeltas);
-        }
-        await syncPlayerAttributesFromVariables();
-        uiLogger.log('[useCommandQueue] 恢复物品使用:', command.data.itemName);
-      }
 
-      // 从队列中移除
-      setCommands(prev => prev.filter(cmd => cmd.id !== commandId));
-      uiLogger.log('[useCommandQueue] 取消指令:', commandId);
+        // 从队列中移除
+        setCommands(prev => prev.filter(cmd => cmd.id !== commandId));
+        uiLogger.log('[useCommandQueue] 取消指令:', commandId);
+      } finally {
+        pendingCancelIdsRef.current.delete(commandId);
+        setCancellingCommandIds(Array.from(pendingCancelIdsRef.current));
+      }
     },
     [commands],
   );
@@ -160,12 +174,15 @@ export function useCommandQueue() {
    * 清空队列（不恢复物品）
    */
   const clearQueue = useCallback(() => {
+    pendingCancelIdsRef.current.clear();
+    setCancellingCommandIds([]);
     setCommands([]);
     uiLogger.log('[useCommandQueue] 队列已清空（不恢复物品）');
   }, []);
 
   return {
     commands,
+    cancellingCommandIds,
     setTravelCommand,
     addUseItemCommand,
     addMartialArtUpgradeCommand,

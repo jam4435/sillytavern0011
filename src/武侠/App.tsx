@@ -189,13 +189,16 @@ const App: React.FC = () => {
   } = useGameState();
   const {
     commands,
+    cancellingCommandIds,
     setTravelCommand,
     addUseItemCommand,
     addMartialArtUpgradeCommand,
     addFactionTaskCommand,
     cancelCommand,
     sendMessageWithCommands,
+    clearQueue,
   } = useCommandQueue();
+  const playerSendInFlightRef = useRef(false);
   const [playerAvatarVersion, setPlayerAvatarVersion] = useState(0);
   const [historyCheckoutJournal, setHistoryCheckoutJournal] = useState<HistoryCheckoutJournal | null>(
     () => readHistoryCheckoutJournal(),
@@ -369,12 +372,17 @@ const App: React.FC = () => {
     eventChronicleAtRoundStartRef.current = null;
     setRecentlyCompletedEvents(null);
     clearVariableChanges();
+    clearQueue();
     setInputPrefill(null);
+    setRegenerateDraftMode(null);
+    setRegenerateDraftPrefill(null);
+    setMapDraftDestination(null);
+    setIsPlayerAvatarPreviewOpen(false);
     setIsCommandQueueOpen(false);
     setIsLatestReplyEditorOpen(false);
     setDisplayedTurnSnapshot(null);
     refreshRecentInputHistory();
-  }, [clearVariableChanges, refreshRecentInputHistory]);
+  }, [clearQueue, clearVariableChanges, refreshRecentInputHistory]);
 
   useEffect(() => {
     variableTraceLogger.log('[App] 组件已挂载', getRuntimeDebugInfo());
@@ -1110,17 +1118,25 @@ const App: React.FC = () => {
 
   const handlePlayerSend = useCallback(
     async (message: string): Promise<string> => {
+      if (playerSendInFlightRef.current || isLoading) {
+        return '';
+      }
       if (historyMutationPending) {
         showError('历史分叉或聊天改名仍在同步中，暂时不能发送新行动。');
         return '';
       }
+      playerSendInFlightRef.current = true;
       let rawReply: string;
       try {
-        rawReply = await sendMessageWithCommands(message, handleSendMessage);
+        try {
+          rawReply = await sendMessageWithCommands(message, handleSendMessage);
+        } finally {
+          setInputPrefill(null);
+          setRegenerateDraftMode(null);
+          setRegenerateDraftPrefill(null);
+        }
       } finally {
-        setInputPrefill(null);
-        setRegenerateDraftMode(null);
-        setRegenerateDraftPrefill(null);
+        playerSendInFlightRef.current = false;
       }
       refreshRecentInputHistory();
       if (historyInputDraft) {
@@ -1144,6 +1160,7 @@ const App: React.FC = () => {
       handleSendMessage,
       historyMutationPending,
       historyInputDraft,
+      isLoading,
       refreshGameStateFromVariables,
       refreshRecentInputHistory,
       sendMessageWithCommands,
@@ -2146,6 +2163,7 @@ const App: React.FC = () => {
                   maintext={processedMaintext}
                   options={currentOptions}
                   onSelectOption={handlePlayerSend}
+                  optionsDisabled={isLoading || historyMutationPending}
                   settings={displaySettings}
                   scrollCommitKey={assistantDisplayCommitKey}
                   onEditLatestReply={handleOpenLatestReplyEditor}
@@ -2180,6 +2198,7 @@ const App: React.FC = () => {
                     {isCommandQueueOpen && (
                       <CommandQueuePopover
                         commands={commands}
+                        cancellingCommandIds={cancellingCommandIds}
                         recentHistory={recentInputHistory}
                         onCancel={cancelCommand}
                         onHistorySelect={handleInputHistorySelect}

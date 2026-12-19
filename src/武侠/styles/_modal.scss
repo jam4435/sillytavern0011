@@ -23,7 +23,7 @@
 .modal-box {
   width: 95%;
   max-width: 64rem;
-  height: 85vh;
+  height: calc(var(--TH-viewport-height, 100dvh) * 0.85);
   background-color: rgba(
     28,
     25,
@@ -117,7 +117,7 @@
 .modal-box.modal-save_load {
   width: min(96%, 80rem);
   max-width: 80rem;
-  height: 90vh;
+  height: calc(var(--TH-viewport-height, 100dvh) * 0.9);
 
   .modal-content {
     overflow: hidden;
@@ -145,17 +145,17 @@
 }
 
 .avatar-preview-overlay {
-  z-index: 70;
+  z-index: 1100;
 }
 
 .chat-rename-overlay {
-  z-index: 200;
+  z-index: 1100;
 }
 
 .avatar-preview-modal {
   width: min(94%, 72rem);
   max-width: 72rem;
-  height: min(88vh, 56rem);
+  height: min(calc(var(--TH-viewport-height, 100dvh) * 0.88), 56rem);
 }
 
 .avatar-preview-content {

@@ -174,6 +174,12 @@ describe('settingsManager ui theme', () => {
     expect(document.documentElement.style.getPropertyValue('--wuxia-chrome-opacity')).toBe('0.45');
     expect(document.documentElement.style.getPropertyValue('--wuxia-modal-opacity')).toBe('0.7');
     expect(document.documentElement.style.colorScheme).toBe('light');
+
+    const setPropertySpy = vi.spyOn(document.documentElement.style, 'setProperty');
+    applySettingsToDOM({ ...settings, fontSize: 18 });
+    expect(setPropertySpy).toHaveBeenCalledWith('--content-font-size', '18px');
+    expect(setPropertySpy).not.toHaveBeenCalledWith('--wuxia-ink-bg-image', expect.anything());
+    setPropertySpy.mockRestore();
   });
 
   it('defaults extra-variable readonly context rounds to zero and migrates legacy settings safely', () => {

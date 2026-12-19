@@ -249,4 +249,40 @@ describe('useCommandQueue', () => {
     expect(restoreEquipmentStateMock).toHaveBeenCalledWith(rollback);
     expect(syncPlayerAttributesMock).toHaveBeenCalledTimes(1);
   });
+
+  it('并发双击取消同一物品指令时只执行一次回滚', async () => {
+    let releaseRestore!: () => void;
+    restoreItemCountMock.mockImplementationOnce(
+      () =>
+        new Promise<void>(resolve => {
+          releaseRestore = resolve;
+        }),
+    );
+    const { result } = renderHook(() => useCommandQueue());
+
+    act(() => {
+      result.current.addUseItemCommand('服用金疮药', {
+        itemName: '金疮药',
+        originalCount: 2,
+      });
+    });
+
+    const commandId = result.current.commands[0].id;
+    let p1!: Promise<void>;
+    let p2!: Promise<void>;
+    act(() => {
+      p1 = result.current.cancelCommand(commandId);
+      p2 = result.current.cancelCommand(commandId);
+    });
+    expect(result.current.cancellingCommandIds).toContain(commandId);
+
+    await act(async () => {
+      releaseRestore();
+      await Promise.all([p1, p2]);
+    });
+
+    expect(restoreItemCountMock).toHaveBeenCalledTimes(1);
+    expect(result.current.cancellingCommandIds).toEqual([]);
+    expect(result.current.commands).toEqual([]);
+  });
 });

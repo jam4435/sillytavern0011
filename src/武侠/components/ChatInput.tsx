@@ -58,6 +58,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
     'assistant-append': '',
   });
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const submittingRef = useRef(false);
   const inputDisabled = disabled || isSubmitting;
   const effectiveRegenerateDrafts =
     regenerateDraftMode === 'user-input'
@@ -158,17 +159,23 @@ const ChatInput: React.FC<ChatInputProps> = ({
     uiLogger.log('   disabled:', inputDisabled);
     uiLogger.log('   条件判断: message.trim() && !disabled =', !!(message.trim() && !inputDisabled));
 
-    if (message.trim() && !inputDisabled) {
+    if (message.trim() && !inputDisabled && !submittingRef.current) {
       uiLogger.log('✅ [ChatInput.handleSend] 条件满足，调用 onSend()');
       const trimmedMessage = message.trim();
       uiLogger.log('   发送内容:', trimmedMessage);
-      clearInput();
-      uiLogger.log('   输入框已清空');
+      submittingRef.current = true;
       setIsSubmitting(true);
       try {
-        await onSend(trimmedMessage);
-        uiLogger.log('   onSend() 调用完成');
+        const result = await onSend(trimmedMessage);
+        const failed = result === false || (typeof result === 'string' && !result.trim());
+        if (!failed) {
+          clearInput();
+          uiLogger.log('   onSend() 调用完成，输入框已清空');
+        } else {
+          uiLogger.warn('   onSend() 未产生有效结果，保留草稿供重试');
+        }
       } finally {
+        submittingRef.current = false;
         setIsSubmitting(false);
       }
     } else {
@@ -177,11 +184,12 @@ const ChatInput: React.FC<ChatInputProps> = ({
   };
 
   const handleRegenerate = async () => {
-    if (regenerateDisabled || !onRegenerate) {
+    if (regenerateDisabled || !onRegenerate || submittingRef.current) {
       return;
     }
 
     setIsRegenerateMenuOpen(false);
+    submittingRef.current = true;
     setIsSubmitting(true);
     try {
       const result = await onRegenerate(
@@ -197,6 +205,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
         setRegenerateDrafts({ 'user-input': '', 'assistant-append': '' });
       }
     } finally {
+      submittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -210,6 +219,9 @@ const ChatInput: React.FC<ChatInputProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) {
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void handlePrimaryAction();

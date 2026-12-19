@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { normalizeLocationPath } from '../../shared/locationPath.js';
 import locationTable from '../武侠地点表.yaml';
 import AvatarImage from './AvatarImage';
-import { getCardBackgroundImage } from './CardOrnaments';
 import FullscreenButton from './FullscreenButton';
 import { Icons } from './Icons';
 import type {
@@ -145,13 +144,6 @@ const drawMartialFateCandidates = (arts: MartialArtData[]): MartialArtData[] => 
   return pool.slice(0, Math.min(MARTIAL_FATE_CHOICE_COUNT, pool.length));
 };
 
-// 天赋抽卡费用（统一提高门槛）
-const TRAIT_DRAW_COST = {
-  positive: 5, // 正面天赋抽卡费用（统一5点）
-  negative: 0, // 负面天赋抽卡（免费，但必须接受结果）
-  mixed: 3, // 混合池抽卡费用（随机正面或负面）
-};
-
 interface NewGameSetupProps {
   onSubmit: (formData: NewGameFormData) => void;
   onBack: () => void;
@@ -276,16 +268,33 @@ const NewGameSetup: React.FC<NewGameSetupProps> = ({ onSubmit, onBack, isLoading
   const [errors, setErrors] = useState<Record<string, string>>({});
 
   // 提示消息状态
-  const [notification, setNotification] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(
-    null,
-  );
+  const [notification, setNotification] = useState<{
+    type: 'success' | 'error' | 'info' | 'warning';
+    message: string;
+  } | null>(null);
+  const notificationTimerRef = useRef<number | null>(null);
+  const [eventPage, setEventPage] = useState(1);
 
   // 显示提示消息
-  const showNotification = useCallback((type: 'success' | 'error' | 'info', message: string) => {
+  const showNotification = useCallback((type: 'success' | 'error' | 'info' | 'warning', message: string) => {
     setNotification({ type, message });
-    // 3秒后自动清除
-    setTimeout(() => setNotification(null), 3000);
+    if (notificationTimerRef.current !== null) {
+      window.clearTimeout(notificationTimerRef.current);
+    }
+    notificationTimerRef.current = window.setTimeout(() => {
+      setNotification(null);
+      notificationTimerRef.current = null;
+    }, 3000);
   }, []);
+
+  useEffect(
+    () => () => {
+      if (notificationTimerRef.current !== null) {
+        window.clearTimeout(notificationTimerRef.current);
+      }
+    },
+    [],
+  );
 
   const genderAvatarOptions = useMemo(() => getAvatarsByGender(gender as AvatarGender), [gender]);
   const selectedAvatar = useMemo(() => getAvatarFromRef(selectedAvatarRef), [selectedAvatarRef]);
@@ -425,6 +434,18 @@ const NewGameSetup: React.FC<NewGameSetupProps> = ({ onSubmit, onBack, isLoading
     });
   }, [eventSearchQuery, eventWorkFilter]);
 
+  const OPENING_EVENTS_PAGE_SIZE = 48;
+  const totalEventPages = Math.max(1, Math.ceil(filteredStoryEvents.length / OPENING_EVENTS_PAGE_SIZE));
+  const safeEventPage = Math.min(eventPage, totalEventPages);
+  const paginatedStoryEvents = useMemo(() => {
+    const startIndex = (safeEventPage - 1) * OPENING_EVENTS_PAGE_SIZE;
+    return filteredStoryEvents.slice(startIndex, startIndex + OPENING_EVENTS_PAGE_SIZE);
+  }, [filteredStoryEvents, safeEventPage]);
+
+  useEffect(() => {
+    setEventPage(1);
+  }, [eventSearchQuery, eventWorkFilter]);
+
   // 总可用点数
   const totalPoints = selectedTalent?.totalPoints ?? 30;
 
@@ -462,8 +483,9 @@ const NewGameSetup: React.FC<NewGameSetupProps> = ({ onSubmit, onBack, isLoading
       const trait = CHARACTER_TRAITS.find(t => t.name === traitName);
       if (drawnTraits.includes(traitName)) {
         // 抽卡获得的负面缺陷依然倒贴返还点数给玩家
-        if (trait && (trait.cost ?? 0) < 0) {
-          total += trait.cost;
+        const traitCost = trait?.cost ?? 0;
+        if (traitCost < 0) {
+          total += traitCost;
         }
         continue;
       }
@@ -837,15 +859,6 @@ const NewGameSetup: React.FC<NewGameSetupProps> = ({ onSubmit, onBack, isLoading
     },
     [selectedTraits, showNotification],
   );
-
-  /**
-   * 锁定或解锁命盘上的特定卡槽
-   */
-  const handleToggleLockBoardSlot = useCallback((index: number) => {
-    setLockedSlotIndices(prev =>
-      prev.includes(index) ? prev.filter(i => i !== index) : [...prev, index],
-    );
-  }, []);
 
   /**
    * 从顶部卡槽直接卸下天赋
@@ -1963,9 +1976,8 @@ const NewGameSetup: React.FC<NewGameSetupProps> = ({ onSubmit, onBack, isLoading
                   <div className="divination-cards-grid">
                     {boardTraits.map((trait, index) => {
                       if (!trait) return null;
-                      const isLocked = lockedSlotIndices.includes(index);
                       const isEquipped = selectedTraits.includes(trait.name);
-                      const rank = trait.rank || '粗浅';
+                      const rank = ('rank' in trait && trait.rank) ? trait.rank : '粗浅';
                       const isNegative = (trait.cost ?? 0) < 0;
 
                       return (
@@ -2381,7 +2393,7 @@ const NewGameSetup: React.FC<NewGameSetupProps> = ({ onSubmit, onBack, isLoading
                       CHARACTER_TRAITS.find(t => t.name === traitName) ||
                       customTraits.find(t => t.name === traitName) ||
                       ({ name: traitName, rank: '粗浅', cost: 0 } as CharacterTrait);
-                    const rank = trait.rank || '粗浅';
+                    const rank = ('rank' in trait && trait.rank) ? trait.rank : '粗浅';
                     const isNegative = (trait.cost ?? 0) < 0;
 
                     return (
@@ -3171,8 +3183,8 @@ const NewGameSetup: React.FC<NewGameSetupProps> = ({ onSubmit, onBack, isLoading
                     {/* 事件列表滚动容器 */}
                     <div className="event-scroll-container">
                       <div className="event-select">
-                        {filteredStoryEvents.length > 0 ? (
-                          filteredStoryEvents.map(event => (
+                        {paginatedStoryEvents.length > 0 ? (
+                          paginatedStoryEvents.map(event => (
                             <div
                               key={event.id}
                               className={`event-card ${selectedEventId === event.id ? 'selected' : ''}`}
@@ -3202,6 +3214,39 @@ const NewGameSetup: React.FC<NewGameSetupProps> = ({ onSubmit, onBack, isLoading
                         )}
                       </div>
                     </div>
+                    {totalEventPages > 1 && (
+                      <div
+                        className="event-pagination"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '0.5rem',
+                          marginTop: '0.5rem',
+                          fontSize: '0.82rem',
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="event-tab"
+                          disabled={safeEventPage <= 1}
+                          onClick={() => setEventPage(prev => Math.max(1, prev - 1))}
+                        >
+                          上一页
+                        </button>
+                        <span>
+                          第 {safeEventPage} / {totalEventPages} 页（共 {filteredStoryEvents.length} 条）
+                        </span>
+                        <button
+                          type="button"
+                          className="event-tab"
+                          disabled={safeEventPage >= totalEventPages}
+                          onClick={() => setEventPage(prev => Math.min(totalEventPages, prev + 1))}
+                        >
+                          下一页
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="custom-opening-editor">

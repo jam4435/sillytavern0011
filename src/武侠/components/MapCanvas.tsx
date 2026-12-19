@@ -248,11 +248,24 @@ const MapCanvas: React.FC<MapCanvasProps> = ({
     [applyCamera, canvasSize],
   );
 
-  const handleWheel = (event: React.WheelEvent<SVGSVGElement>) => {
-    event.preventDefault();
-    const factor = event.deltaY < 0 ? 1.18 : 1 / 1.18;
-    zoomAtPoint(event.clientX, event.clientY, cameraRef.current.zoom * factor);
-  };
+  const zoomAtPointRef = useRef(zoomAtPoint);
+  zoomAtPointRef.current = zoomAtPoint;
+
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+
+    const handleNativeWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const factor = event.deltaY < 0 ? 1.18 : 1 / 1.18;
+      zoomAtPointRef.current(event.clientX, event.clientY, cameraRef.current.zoom * factor);
+    };
+
+    svg.addEventListener('wheel', handleNativeWheel, { passive: false });
+    return () => {
+      svg.removeEventListener('wheel', handleNativeWheel);
+    };
+  }, []);
 
   const beginPinchGesture = () => {
     const points = Array.from(activePointersRef.current.values());
@@ -484,7 +497,6 @@ const MapCanvas: React.FC<MapCanvasProps> = ({
         viewBox={`${viewport.x} ${viewport.y} ${viewport.width} ${viewport.height}`}
         preserveAspectRatio={canvasSize.width <= 768 ? 'none' : 'xMidYMid meet'}
         aria-label="射雕与神雕剧情地图"
-        onWheel={handleWheel}
         onDoubleClick={event => zoomAtPoint(event.clientX, event.clientY, cameraRef.current.zoom * 1.4)}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}

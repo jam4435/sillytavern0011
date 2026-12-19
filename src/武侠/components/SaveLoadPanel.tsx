@@ -133,7 +133,7 @@ const SaveLoadPanel: React.FC<SaveLoadPanelProps> = ({ gameState, isBusy = false
   const [lastFailureDiagnostic, setLastFailureDiagnostic] = useState<HistoryCheckoutFailureDiagnostic | null>(
     () => readLastHistoryCheckoutFailure(),
   );
-  const [lastCheckout, setLastCheckout] = useState<HistoryCheckoutResult | null>(null);
+  const [, setLastCheckout] = useState<HistoryCheckoutResult | null>(null);
   const [diagnosticCopyState, setDiagnosticCopyState] = useState('');
   const [confirmLegacyRepair, setConfirmLegacyRepair] = useState(false);
   const [confirmDegradedContinue, setConfirmDegradedContinue] = useState(false);

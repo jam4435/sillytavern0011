@@ -10,6 +10,7 @@ import type { InputHistoryEntry } from '../utils/inputHistory';
 
 interface CommandQueuePopoverProps {
   commands: PendingCommand[];
+  cancellingCommandIds?: string[];
   recentHistory: InputHistoryEntry[];
   onCancel: (commandId: string) => void | Promise<void>;
   onHistorySelect: (entry: InputHistoryEntry) => void;
@@ -18,6 +19,7 @@ interface CommandQueuePopoverProps {
 
 const CommandQueuePopover: React.FC<CommandQueuePopoverProps> = ({
   commands,
+  cancellingCommandIds = [],
   recentHistory,
   onCancel,
   onHistorySelect,
@@ -70,10 +72,12 @@ const CommandQueuePopover: React.FC<CommandQueuePopoverProps> = ({
                     <div className="command-text">{command.text}</div>
                   </div>
                   <button
+                    type="button"
                     className="cancel-btn"
+                    disabled={cancellingCommandIds.includes(command.id)}
                     onClick={() => onCancel(command.id)}
                     aria-label="取消指令"
-                    title="取消指令"
+                    title={cancellingCommandIds.includes(command.id) ? '正在取消...' : '取消指令'}
                   >
                     <X size={15} />
                   </button>
