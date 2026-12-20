@@ -425,7 +425,7 @@ export {
   DEFAULT_VARIABLE_STRUCTURE_TEMPLATE,
 } from '../prompts/variablePromptDefaults';
 
-export const DEFAULT_VARIABLE_PROMPT_EXCLUDED_TAGS = ['tucao', 'current_event', 'progress'].join('\n');
+export const DEFAULT_VARIABLE_PROMPT_EXCLUDED_TAGS = ['tucao', 'current_event', 'progress', 'card_thinking'].join('\n');
 export const DEFAULT_VARIABLE_PROMPT_BODY_START_MARKERS = '</konatan_planning~>';
 
 export const DEFAULT_SUMMARY_API_CONFIG: SummaryApiConfig = {

@@ -1,3 +1,5 @@
+import conversationSummaryPromptRaw from '../../../世界书/金庸群侠传1/世界书/对话摘要指令.txt?raw';
+import conversationMemoryPromptRaw from '../../../世界书/金庸群侠传1/世界书/记忆区.txt?raw';
 import { dataLogger } from './logger';
 import {
   applyEraBaseRegexRule,
@@ -24,65 +26,14 @@ const OWN_REGEX_IDS = new Set([
   'wuxia-card-summary-old-user-empty',
 ]);
 
-export const CONVERSATION_SUMMARY_ENTRY_CONTENT = `<对话摘要协议>
-每次回复都要在正文结束后输出一个且仅一个 <summary>...</summary> 摘要块。
+function normalizeWorldbookPromptRaw(value: string): string {
+  return value.replace(/\r\n/g, '\n').trim();
+}
 
-要求：
-- 约 80～120 个中文字符，客观记录本轮真正发生且后续可能需要记住的事实。
-- 必须覆盖本轮 User 的关键行动/意图与 assistant 实际给出的结果；若两者冲突，以实际发生的结果为准。
-- 优先保留：游戏内时间推进、地点变化、关键人物参与、关系阶段变化、伤病/身份/物品/任务/事件的重要变化，以及尚未解决但明确成立的后续事项。
-- 不复述对白修辞、战斗逐招过程、气氛描写或无长期意义的短时情绪。
-- 不编造正文没有发生的事实；不输出思维过程。
-- <summary> 必须是独立 XML 块，不能嵌进其他 XML 标签。
-- inline 变量模式下顺序为：正文 → <summary> → VariableThink/VariableInsert/Edit/Delete；extra 变量模式下 <summary> 位于正文末尾。
-</对话摘要协议>`;
+export const CONVERSATION_SUMMARY_ENTRY_CONTENT = normalizeWorldbookPromptRaw(conversationSummaryPromptRaw);
 
 export const CONVERSATION_MEMORY_ENTRY_NAME = '记忆区';
-export const CONVERSATION_MEMORY_ENTRY_CONTENT = `<%
-const 世界史记忆 = getvar('stat_data.世界史记忆', { scope: 'local' });
-const 世界史总览 = 世界史记忆 && 世界史记忆.总览摘要;
-if (世界史总览 && typeof 世界史总览.摘要 === 'string' && 世界史总览.摘要.trim()) {
--%>
-<长期世界史总览>
-以下是较早世界事件的压缩总览，属于已经发生的客观历史，不要把其中事件当作本轮新发生。
-<%- 世界史总览.摘要.trim() %>
-</长期世界史总览>
-<% } -%>
-
-<%
-const 世界史章节 = 世界史记忆 && 世界史记忆.章节摘要;
-if (世界史章节 && typeof 世界史章节 === 'object' && Object.keys(世界史章节).length > 0) {
-  const 世界史时间值 = time => {
-    const value = time && typeof time === 'object' ? time : {};
-    return (Number(value.年) || 0) * 1000000 + (Number(value.月) || 0) * 10000 +
-      (Number(value.日) || 0) * 100 + (Number(value.时) || 0);
-  };
-  const 排序世界史章节 = Object.entries(世界史章节)
-    .filter(([, 章节]) => 章节 && typeof 章节 === 'object' && typeof 章节.摘要 === 'string' && 章节.摘要.trim())
-    .sort((左, 右) => 世界史时间值(左[1].起始时间) - 世界史时间值(右[1].起始时间));
--%>
-<长期世界史章节记忆>
-以下是按发生时间排列的较早世界事件章节摘要。它们用于替代已经归档的详细事件记录，不要把其中事件当作本轮新发生。
-<% for (const [, 章节] of 排序世界史章节) { -%>
-<%- 章节.摘要.trim() %>
-<% } -%>
-</长期世界史章节记忆>
-<% } -%>
-
-<%
-const 章节摘要 = getvar('stat_data.叙事记忆.章节摘要', { scope: 'local' });
-if (章节摘要 && typeof 章节摘要 === 'object' && Object.keys(章节摘要).length > 0) {
-  const 排序章节 = Object.values(章节摘要)
-    .filter(章节 => 章节 && typeof 章节 === 'object' && typeof 章节.摘要 === 'string' && 章节.摘要.trim())
-    .sort((左, 右) => Number(左?.起始楼层 || 0) - Number(右?.起始楼层 || 0));
--%>
-<长期叙事记忆>
-以下内容是更早剧情压缩后的长期记忆，按真实先后顺序排列。它们用于替代已经退出上下文的旧原文，不要把其中事件当作本轮新发生。
-<% for (const 章节 of 排序章节) { -%>
-<%- 章节.摘要.trim() %>
-<% } -%>
-</长期叙事记忆>
-<% } -%>`;
+export const CONVERSATION_MEMORY_ENTRY_CONTENT = normalizeWorldbookPromptRaw(conversationMemoryPromptRaw);
 function clampRecentReplies(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_CONVERSATION_SUMMARY_RECENT_REPLIES;
   return Math.max(1, Math.min(20, Math.floor(value)));

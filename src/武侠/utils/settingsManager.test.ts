@@ -315,7 +315,7 @@ describe('settingsManager ui theme', () => {
 
   it('defaults and persists the extra-variable body cleaning rules', () => {
     const defaults = createDefaultDisplaySettings().summarySettings;
-    expect(defaults.variablePromptExcludedTags).toBe('tucao\ncurrent_event\nprogress');
+    expect(defaults.variablePromptExcludedTags).toBe('tucao\ncurrent_event\nprogress\ncard_thinking');
     expect(defaults.variablePromptBodyStartMarkers).toBe('</konatan_planning~>');
 
     window.localStorage.setItem(

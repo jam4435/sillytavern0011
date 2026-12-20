@@ -85,21 +85,20 @@ describe('变量模型显式分点检查契约', () => {
   const guidance = readFileSync(resolve(process.cwd(), 'src/武侠/prompts/变量指导.txt'), 'utf8');
   const checkNumbers = (text: string) => [...text.matchAll(/^(\d{2})\./gm)].map(match => Number(match[1]));
 
-  it('有参与事件时仅保留 01～08，采信正文事件记录而不重判完成状态', () => {
+  it('有参与事件时仅保留 01～07，按事件记录阶段等分窗口并保护玩家奖励不双发', () => {
     const rendered = renderVariableConditionalTemplate(guidance, makeSlots({ participationEvents: '参与事件.测试' }));
-    expect(checkNumbers(rendered)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
-    expect(rendered).toContain('不自行重判完成情况');
-    expect(rendered).toContain('缺失或不匹配时不臆造阶段进度');
-    expect(rendered).toContain('按记录的阶段总数等分事件时间窗口');
-    expect(rendered).toContain('参与事件按第4节阶段规则推进');
+    expect(checkNumbers(rendered)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(rendered).toContain('根据记录中的总阶段数将事件时间窗口等分');
+    expect(rendered).toContain('不得臆造未发生的阶段推进');
+    expect(rendered).toContain('`玩家奖励`');
+    expect(rendered).toContain('禁止在事件进行期间将同一笔奖励提前直写进`user数据`');
   });
 
   it('无参与事件时仅保留 01～06，时间根据正文实际耗时判断', () => {
     const rendered = renderVariableConditionalTemplate(guidance, makeSlots());
     expect(checkNumbers(rendered)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(rendered).toContain('旧完整时间加实际耗时计算新时间');
-    expect(rendered).not.toContain('不自行重判完成情况');
-    expect(rendered).not.toContain('按记录的阶段总数等分事件时间窗口');
+    expect(rendered).not.toContain('根据记录中的总阶段数将事件时间窗口等分');
   });
 
   it('要求完整非空 VariableThink、正向判断与操作一致', () => {
@@ -111,9 +110,10 @@ describe('变量模型显式分点检查契约', () => {
     expect(guidance).not.toContain('只输出一个闭合的<VariableThink></VariableThink>');
   });
 
-  it('时间规则按事件和非事件区分，不再反对按事件阶段等分', () => {
-    expect(guidance).toContain('参与事件按第4节阶段规则推进');
-    expect(guidance).toContain('无参与事件时按正文实际过程判断耗时');
+  it('时间规则明确 360 天武侠历五字段原子更新，按事件与非事件区分', () => {
+    expect(guidance).toContain('武侠历每年固定 12 个月、每月固定 30 日');
+    expect(guidance).toContain('一次性完整写入 `年/月/日/时/分` 五个字段');
+    expect(guidance).toContain('按正文实际过程判断耗时');
     expect(guidance).not.toContain('事件总时长机械均摊');
     expect(guidance).toContain('不按回复篇幅或回合数机械推算');
   });

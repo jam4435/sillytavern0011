@@ -47,34 +47,10 @@ function selectWorldEventsForPrompt(worldEvents, archivedEvents, archivedChapter
     .sort((left, right) => getEventTimeValue(left[1]) - getEventTimeValue(right[1]) ||
       left[0].localeCompare(right[0]));
 }
-
-const 本轮随机数 = buildPromptRandomNumbers();
-const 原始世界事件 = getvar('stat_data.世界事件', { scope: 'local' });
-const 已归档世界事件 = getvar('stat_data.世界史记忆.已归档事件', { scope: 'local' });
-const 世界史章节摘要 = getvar('stat_data.世界史记忆.章节摘要', { scope: 'local' });
-const 世界事件上下文 = selectWorldEventsForPrompt(原始世界事件, 已归档世界事件, 世界史章节摘要);
-if (世界事件上下文.length > 0) {
 -%>
-# 世界历史（近期详细记录，只读）
-<% for (const [, 事件] of 世界事件上下文) { -%>
-<%- formatPromptDate(事件.时间) %>|<%- compactPromptField(事件.地点) %>|<%- compactPromptField(事件.概要) %>
-<% } -%>
-
-<% } -%>
-
-<数值区>
-
-<随机数>
-<%- 本轮随机数 %>
-</随机数>
-
-<战力区>
-{{ERA:前端变量.战力区}}
-</战力区>
-</数值区>
 
 <战斗判定规则>
-1. `<战力区>`每行格式为`角色|位置:完整路径|基础:数值|功法类型:功法名=战力;...`，未拥有的功法类型会被省略
+1. `<战力区>`每行格式为`角色|基础:数值|功法类型:功法名=战力;...`，未拥有的功法类型会被省略（已按严格活动区筛选，不再重复输出位置字段）
 2. 战力区包含同一严格活动区的人物；同一前三段不等于具体同场。只有完整位置一致，或正文已经描述靠近、会合、追来、闯入等过程，角色才可作为实际参战者
 3. 当战斗发生时，根据双方本次实际使用的具名功法，在对应角色行找到战力
 4. 普通未具名攻击、招架或闪避没有对应具名功法时，改用该角色的`基础`战力；基础与具名功法只能二选一，不能相加，基础不附带任何功法特性
@@ -112,3 +88,29 @@ if (世界事件上下文.length > 0) {
 </战斗判定>
 
 </战斗判定规则>
+
+<%
+const 本轮随机数 = buildPromptRandomNumbers();
+const 原始世界事件 = getvar('stat_data.世界事件', { scope: 'local' });
+const 已归档世界事件 = getvar('stat_data.世界史记忆.已归档事件', { scope: 'local' });
+const 世界史章节摘要 = getvar('stat_data.世界史记忆.章节摘要', { scope: 'local' });
+const 世界事件上下文 = selectWorldEventsForPrompt(原始世界事件, 已归档世界事件, 世界史章节摘要);
+if (世界事件上下文.length > 0) {
+-%>
+# 世界历史（近期详细记录，只读）
+<% for (const [, 事件] of 世界事件上下文) { -%>
+<%- formatPromptDate(事件.时间) %>|<%- compactPromptField(事件.地点) %>|<%- compactPromptField(事件.概要) %>
+<% } -%>
+
+<% } -%>
+
+<数值区>
+
+<随机数>
+<%- 本轮随机数 %>
+</随机数>
+
+<战力区>
+{{ERA:前端变量.战力区}}
+</战力区>
+</数值区>

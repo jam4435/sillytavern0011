@@ -288,23 +288,115 @@ const externalFollowupTargets = followupTargetLocations
 
 <%
 const allCharacters = variables.stat_data.角色数据;
-const playerLocation = variables.stat_data.user数据?.所在位置;
-const presentCharacters = {};
-if (playerLocation && allCharacters) {
-  for (const charName in allCharacters) {
-    if (!Object.prototype.hasOwnProperty.call(allCharacters, charName) || charName === '$template') continue;
-    const character = allCharacters[charName];
-    if (!isSameLocationScope(character.所在位置, playerLocation)) continue;
-    const filtered = {};
-    for (const key in character) {
-      if (key === '初始属性' || key.startsWith('$')) continue;
-      if (key === '出生年份' && worldTime && Number.isFinite(Number(character.出生年份))) {
-        filtered.年龄 = (worldTime.年 || 0) - Number(character.出生年份);
-      } else {
-        filtered[key] = character[key];
+const playerLocation = normalizeFullLocationPath(variables.stat_data.user数据?.所在位置);
+const playerName = typeof variables.stat_data.user数据?.用户名 === 'string'
+  ? variables.stat_data.user数据.用户名.trim()
+  : '';
+const rawActiveParticipation = variables.stat_data.参与事件;
+const eventKeyNpcNames = new Set();
+if (rawActiveParticipation && typeof rawActiveParticipation === 'object' && !Array.isArray(rawActiveParticipation)) {
+  for (const [evName, evObj] of Object.entries(rawActiveParticipation)) {
+    if (evName.startsWith('$') || !evObj || typeof evObj !== 'object') continue;
+    for (const op of ['insert', 'update', 'delete']) {
+      const bucket = evObj[op];
+      if (bucket && typeof bucket === 'object' && !Array.isArray(bucket)) {
+        for (const k of Object.keys(bucket)) {
+          if (!k.startsWith('$') && k !== 'user数据') eventKeyNpcNames.add(k);
+        }
       }
     }
-    presentCharacters[charName] = filtered;
+    if (Array.isArray(evObj.参与人物)) {
+      for (const p of evObj.参与人物) {
+        if (typeof p === 'string' && p.trim()) eventKeyNpcNames.add(p.trim());
+      }
+    }
+  }
+}
+
+function compactCharacterBiographies(rawBios, maxRawCount = 8) {
+  if (!rawBios || typeof rawBios !== 'object' || Array.isArray(rawBios)) return rawBios;
+  const entries = Object.entries(rawBios).filter(([k]) => !k.startsWith('$'));
+  if (entries.length <= maxRawCount) return Object.fromEntries(entries);
+  const stageEntries = [];
+  const rawEntries = [];
+  for (const pair of entries) {
+    const [k, v] = pair;
+    // 阶段总结、人生重大节点（无固定单日括号前缀或含阶段/宗门/结义/拜师/生死关键词）永久保留
+    if (!/^\(\d+\.\d+\.\d+\)/.test(String(v ?? '').trim()) || /阶段|生死|拜师|结义|成婚|叛门|重伤|师徒/.test(k + String(v ?? ''))) {
+      stageEntries.push(pair);
+    } else {
+      rawEntries.push(pair);
+    }
+  }
+  const keptRaw = rawEntries.slice(-maxRawCount);
+  const kept = new Map([...stageEntries, ...keptRaw]);
+  return Object.fromEntries(kept);
+}
+
+function buildNpcAge(character) {
+  if (worldTime && Number.isFinite(Number(character.出生年份))) {
+    return (worldTime.年 || 0) - Number(character.出生年份);
+  }
+  return undefined;
+}
+
+const presentCharacters = {};
+const bystanderCharacters = {};
+if (playerLocation && allCharacters && typeof allCharacters === 'object') {
+  const playerSegments = playerLocation.split('/');
+  const playerHasScene = playerSegments.length >= 4;
+  for (const charName in allCharacters) {
+    if (!Object.prototype.hasOwnProperty.call(allCharacters, charName) || charName.startsWith('$')) continue;
+    const character = allCharacters[charName];
+    if (!character || typeof character !== 'object' || Array.isArray(character)) continue;
+    const charLoc = normalizeFullLocationPath(character.所在位置);
+    const sameScope = isSameLocationScope(charLoc, playerLocation);
+    const isEventKeyNpc = eventKeyNpcNames.has(charName);
+    if (!sameScope && !isEventKeyNpc) continue;
+
+    const exactSameSpot = Boolean(charLoc && charLoc === playerLocation);
+    const hasPlayerRelation = Boolean(
+      character.关系网 &&
+      typeof character.关系网 === 'object' &&
+      ((playerName && Object.prototype.hasOwnProperty.call(character.关系网, playerName)) ||
+        Object.prototype.hasOwnProperty.call(character.关系网, 'User') ||
+        Object.prototype.hasOwnProperty.call(character.关系网, '玩家')),
+    );
+    // A 级（同具体场景或无四级细分时的核心/关系人物）：完整必要档案 + 保留阶段记忆与近期经历
+    if (exactSameSpot || (!playerHasScene && (isEventKeyNpc || hasPlayerRelation))) {
+      const filtered = {};
+      for (const key in character) {
+        if (!Object.prototype.hasOwnProperty.call(character, key) || key === '初始属性' || key.startsWith('$')) continue;
+        if (key === '出生年份') {
+          const age = buildNpcAge(character);
+          if (age !== undefined) filtered.年龄 = age;
+        } else if (key === '人物经历') {
+          filtered.人物经历 = compactCharacterBiographies(character.人物经历, 10);
+        } else {
+          filtered[key] = character[key];
+        }
+      }
+      presentCharacters[charName] = filtered;
+    } else if (isEventKeyNpc) {
+      // B 级（当前参与事件关键人物，位于同活动区他处）：精简核心档案
+      const brief = {};
+      for (const key of ['所在位置', '身份', '性格', '境界', '状态', '关系网', '重要物品']) {
+        if (character[key] !== undefined) brief[key] = character[key];
+      }
+      const age = buildNpcAge(character);
+      if (age !== undefined) brief.年龄 = age;
+      if (character.人物经历 !== undefined) brief.人物经历 = compactCharacterBiographies(character.人物经历, 6);
+      presentCharacters[charName] = brief;
+    } else {
+      // C 级（同活动区其他非同场路人）：仅保留轻量化名录，降低上下文开销
+      const compact = {};
+      for (const key of ['所在位置', '性别', '身份', '境界', '状态']) {
+        if (character[key] !== undefined) compact[key] = character[key];
+      }
+      const age = buildNpcAge(character);
+      if (age !== undefined) compact.年龄 = age;
+      bystanderCharacters[charName] = compact;
+    }
   }
 }
 if (Object.keys(presentCharacters).length > 0) {
@@ -312,5 +404,10 @@ if (Object.keys(presentCharacters).length > 0) {
 <角色数据>
 <%- toPromptYaml(presentCharacters) %>
 </角色数据>
+<% } -%>
+<% if (Object.keys(bystanderCharacters).length > 0) { -%>
+<同活动区其余人物简录>
+<%- toPromptYaml(bystanderCharacters) %>
+</同活动区其余人物简录>
 <% } -%>
 </系统信息>
