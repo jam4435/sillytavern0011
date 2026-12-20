@@ -661,18 +661,41 @@ function pushObservedChange(
   }
 }
 
+type DiffScope = Map<string | number, DiffScope | null>;
+
+function buildDiffScope(paths?: VariablePath[] | null): DiffScope | null {
+  if (!paths?.length) return null;
+  const root: DiffScope = new Map();
+  for (const path of paths) {
+    if (!path.length) return null;
+    let node = root;
+    for (const [index, key] of path.entries()) {
+      const child = node.get(key);
+      if (child === null) break;
+      if (index === path.length - 1) {
+        node.set(key, null);
+      } else {
+        const next: DiffScope = child ?? new Map();
+        node.set(key, next);
+        node = next;
+      }
+    }
+  }
+  return root;
+}
+
 function visitObservedDiffs(
   beforeValue: unknown,
   afterValue: unknown,
   path: VariablePath,
   visit: (candidate: VariableObservedDiffCandidate) => void,
+  scope: DiffScope | null = null,
 ): void {
-  if (areValuesEqual(beforeValue, afterValue)) {
-    return;
-  }
+  if (beforeValue === afterValue) return;
 
   const beforeIsContainer = isContainer(beforeValue);
   const afterIsContainer = isContainer(afterValue);
+  if (!beforeIsContainer && !afterIsContainer && areValuesEqual(beforeValue, afterValue)) return;
 
   if (beforeValue === undefined && afterIsContainer) {
     const entries = getVisibleEntries(afterValue);
@@ -681,7 +704,7 @@ function visitObservedDiffs(
       return;
     }
     for (const [key, childValue] of entries) {
-      visitObservedDiffs(undefined, childValue, [...path, key], visit);
+      if (!scope || scope.has(key)) visitObservedDiffs(undefined, childValue, [...path, key], visit, scope?.get(key));
     }
     return;
   }
@@ -693,7 +716,7 @@ function visitObservedDiffs(
       return;
     }
     for (const [key, childValue] of entries) {
-      visitObservedDiffs(childValue, undefined, [...path, key], visit);
+      if (!scope || scope.has(key)) visitObservedDiffs(childValue, undefined, [...path, key], visit, scope?.get(key));
     }
     return;
   }
@@ -717,6 +740,7 @@ function visitObservedDiffs(
   }
 
   for (const key of keySet) {
+    if (scope && !scope.has(key)) continue;
     if (isHiddenVariableKey(key)) {
       continue;
     }
@@ -730,7 +754,7 @@ function visitObservedDiffs(
       ? afterRecord[key]
       : (afterRecord as Record<string, unknown>)[String(key)];
 
-    visitObservedDiffs(beforeChild, afterChild, [...path, key], visit);
+    visitObservedDiffs(beforeChild, afterChild, [...path, key], visit, scope?.get(key));
   }
 }
 
@@ -741,6 +765,7 @@ function visitObservedDiffs(
 export function createVariableSnapshotDiff(
   previousStatData: Record<string, unknown> | null,
   nextStatData: Record<string, unknown> | null,
+  scopePaths?: VariablePath[] | null,
 ): VariableSnapshotDiffChange[] {
   if (!previousStatData || !nextStatData) return [];
   const changes: VariableSnapshotDiffChange[] = [];
@@ -751,7 +776,7 @@ export function createVariableSnapshotDiff(
       beforeValue: candidate.beforeValue,
       afterValue: candidate.afterValue,
     });
-  });
+  }, buildDiffScope(scopePaths));
   return changes;
 }
 

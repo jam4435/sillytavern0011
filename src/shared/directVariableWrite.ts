@@ -252,24 +252,14 @@ const getEraDiffScopePaths = (
   });
 };
 
-const pathsOverlap = (left: VariablePath, right: VariablePath): boolean => {
-  const length = Math.min(left.length, right.length);
-  for (let index = 0; index < length; index += 1) {
-    if (left[index] !== right[index]) return false;
-  }
-  return true;
-};
-
 const createEraScopedVariableSnapshotDiff = (
   eventName: EraVariableWriteEventName,
   detail: unknown,
   beforeStatData: Record<string, unknown> | null,
   afterStatData: Record<string, unknown> | null,
 ): VariableSnapshotDiffChange[] => {
-  const allChanges = createVariableSnapshotDiff(beforeStatData, afterStatData);
   const scopePaths = getEraDiffScopePaths(eventName, detail);
-  if (!scopePaths) return allChanges;
-  return allChanges.filter(change => scopePaths.some(scopePath => pathsOverlap(change.path, scopePath)));
+  return createVariableSnapshotDiff(beforeStatData, afterStatData, scopePaths);
 };
 
 const normalizeTransactionId = (transactionId: unknown): string | undefined =>

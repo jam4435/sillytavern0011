@@ -1,6 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 describe('ERA 关键事件诊断独立存储', () => {
+  it('普通日志跨实例合并，切页立即刷盘，清空后微任务不得恢复旧条目', async () => {
+    const a = await import('./diagnostics');
+    vi.resetModules();
+    const b = await import('./diagnostics');
+    a.clearEraDiagnostics();
+    a.recordEraDiagnostic('a', 'ordinary');
+    b.recordEraDiagnostic('b', 'ordinary');
+    window.dispatchEvent(new Event('pagehide'));
+    const stored = JSON.parse(localStorage.getItem(a.ERA_DIAGNOSTICS_STORAGE_KEY) ?? '[]');
+    expect(stored.map((entry: { source: string }) => entry.source)).toEqual(['a', 'b']);
+    a.recordEraDiagnostic('a', 'ordinary');
+    b.clearEraDiagnostics();
+    await Promise.resolve();
+    expect(a.readEraDiagnostics()).toEqual([]);
+  });
   beforeEach(() => {
     localStorage.clear();
     vi.resetModules();

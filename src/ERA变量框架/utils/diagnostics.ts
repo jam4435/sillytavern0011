@@ -1,5 +1,7 @@
 'use strict';
 
+import { readSettlementSummary } from './diagnosticSummary';
+
 export const ERA_DIAGNOSTICS_STORAGE_KEY = 'era_diagnostics_v1';
 export const ERA_CRITICAL_DIAGNOSTICS_STORAGE_KEY = 'era_critical_diagnostics_v1';
 
@@ -65,6 +67,7 @@ export type EraDiagnosticWatchdogFinish = (
 ) => void;
 
 interface EraDiagnosticsApi {
+  summary: (frontend?: Parameters<typeof readSettlementSummary>[1]) => ReturnType<typeof readSettlementSummary>;
   version: 1;
   runtimeId: string;
   read: () => EraDiagnosticEntry[];
@@ -194,11 +197,34 @@ export function updateEraDiagnosticState(key: string, value: unknown): void {
   runtimeState[key] = sanitizeValue(value);
 }
 
+// 同源 iframe 共享尚未落盘的短批次。每次刷盘仍合并最新存储，切页和关键错误立即刷盘。
+function pendingBatch(): EraDiagnosticEntry[] {
+  try {
+    const host = (window.top ?? window) as Window & { __eraPendingDiagnosticsV1?: EraDiagnosticEntry[] };
+    return (host.__eraPendingDiagnosticsV1 ??= []);
+  } catch {
+    return [];
+  }
+}
+const pending = pendingBatch();
+
+function flushDiagnostics(): void {
+  if (!pending.length) return;
+  const current = readPersistedEntries();
+  const ids = new Set(current.map(entry => `${entry?.runtimeId}:${entry?.sequence}`));
+  const batch = pending.splice(0).filter(entry => !ids.has(`${entry.runtimeId}:${entry.sequence}`));
+  persistEntries([...current, ...batch]);
+}
+
+window.addEventListener('pagehide', flushDiagnostics);
+
 export function readEraDiagnostics(): EraDiagnosticEntry[] {
+  flushDiagnostics();
   return [...readPersistedEntries()];
 }
 
 export function clearEraDiagnostics(): void {
+  pending.length = 0;
   memoryEntries = [];
   criticalEntries = [];
   try {
@@ -227,7 +253,13 @@ export function recordEraDiagnostic(
     ...(correlationId ? { correlationId } : {}),
     details: sanitizeValue(details) as Record<string, unknown>,
   };
-  persistEntries([...readPersistedEntries(), entry]);
+  pending.push(entry);
+  if (pending.length >= 64 || CRITICAL_EVENTS.has(event) || details.error !== undefined ||
+      /error|fail|timeout|watchdog/i.test(event)) {
+    flushDiagnostics();
+  } else if (pending.length === 1) {
+    queueMicrotask(flushDiagnostics);
+  }
   if (CRITICAL_EVENTS.has(event)) persistCriticalEntry(entry);
   return entry;
 }
@@ -294,6 +326,7 @@ export function startEraDiagnosticWatchdog({
 
 function installDiagnosticsApi(): void {
   const api: EraDiagnosticsApi = {
+    summary: frontend => readSettlementSummary(pending, frontend),
     version: ERA_DIAGNOSTICS_VERSION,
     runtimeId,
     read: readEraDiagnostics,
