@@ -96,6 +96,7 @@ vi.mock('./era-write-helper.js', () => {
     writeDirectAssign: writeDirectAssignMock,
     writeDirectInsert: writeDirectInsertMock,
     writeDirectUpdate: writeDirectUpdateMock,
+    waitForManualSyncWriteDone: vi.fn(),
     writeEraTransaction,
     writeEraTransactionResult: vi.fn(async (...args) => ({
       status: (await writeEraTransaction(...args)) ? 'confirmed' : 'unconfirmed',
@@ -1543,6 +1544,49 @@ describe('ERA 主线初始化控制', () => {
       .map(([, detail]) => (detail as {status: string}).status);
     return { vars, counters, ops, write, identity, start, finish, statuses };
   }
+
+  it('无刷新建楼须同步并回读 MK，只有回执不能放行', async () => {
+    const { vars, start, finish, statuses, write } = await startSettlementFixture();
+    const writer = await import('./era-write-helper.js');
+    const sync = vi.mocked(writer.waitForManualSyncWriteDone).mockResolvedValue(true);
+    await start();
+    const msg = { message_id: 7, swipe_id: 0, swipes: ['短正文'] };
+    vi.mocked(getChatMessages).mockReturnValue([msg] as never);
+    await finish();
+    expect(statuses()).toEqual(['failed']);
+    expect(write).not.toHaveBeenCalled();
+    sync.mockImplementationOnce(async () => {
+      msg.swipes[0] = '<era_data>{"era-message-key"="fresh"}</era_data>短正文';
+      vars.ERAMetaData.SelectedMks[7] = 'fresh';
+      return true;
+    });
+    await finish();
+    expect(statuses()).toEqual(['failed', 'success']);
+  });
+
+  it('前端等待函数收到后端失败后拒绝封存，核对落库再确认时不重复扣减', async () => {
+    const { completeTurnEventsAndWait } = await import('../shared/turnEventSettlement');
+    const { start, identity, counters, write, statuses } = await startSettlementFixture();
+    write.mockImplementationOnce(async () => {
+      counters.旧线索 = 2;
+      return false;
+    });
+    await start();
+    await expect(completeTurnEventsAndWait(identity, 1000)).rejects.toThrow('后续线索计数事务未确认');
+    await expect(completeTurnEventsAndWait(identity, 1000)).resolves.toBeUndefined();
+    expect(statuses()).toEqual(['failed', 'success']);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(counters.旧线索).toBe(2);
+  });
+
+  it('前端同时等待同一回合时，后端只执行一次计数事务', async () => {
+    const { completeTurnEventsAndWait } = await import('../shared/turnEventSettlement');
+    const { start, identity, counters, write } = await startSettlementFixture();
+    await start();
+    await Promise.all([completeTurnEventsAndWait(identity, 1000), completeTurnEventsAndWait(identity, 1000)]);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(counters.旧线索).toBe(2);
+  });
 
   it.each([99, 100, 101])('结算期间延迟 %i ms 的写入尾随清理先于稳定应答', async delay => {
     const { start, finish, ops, write, counters, statuses } = await startSettlementFixture();

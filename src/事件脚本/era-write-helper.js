@@ -547,7 +547,7 @@ async function waitForTransactionWriteDone(transactionId, transactionSignature, 
  * manual_sync 仅入 ERA 的异步队列；eventEmit 完成并不意味着变量重放已完成。
  * 通过唯一 syncId 等待同一笔同步的 writeDone，避免误认其他 resync。
  */
-async function waitForManualSyncWriteDone(reason, timeoutMs = 5000) {
+export async function waitForManualSyncWriteDone(reason, timeoutMs = 5000) {
   const syncId = `event-script-sync-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   return new Promise(resolve => {
     let finished = false;

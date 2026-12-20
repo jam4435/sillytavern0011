@@ -55,7 +55,7 @@
     selectEarliestDiscoverableEventPerRegion,
     sortUnstartedEventsByTrigger,
   } = await import('./era-event-scheduler.js');
-  const { writeDirectAssign, writeDirectInsert, writeDirectUpdate, writeEraTransactionResult } =
+  const { writeDirectAssign, writeDirectInsert, writeDirectUpdate, writeEraTransactionResult, waitForManualSyncWriteDone } =
     await import('./era-write-helper.js');
   const { initializeEventNotificationBridge, notifyEvent } = await import('./era-notifications.js');
   const { readHistoryCheckoutJournal, isHistoryCheckoutJournalExpired } =
@@ -1528,6 +1528,23 @@
       const options = { requireConfirmedSettlement: true, budget };
       turn.running = enqueueEventWork(`turn-completed:${messageId}`, async () => {
         if (!isInitialized) throw new Error('事件系统尚未初始化，无法确认回合事件稳定');
+        // refresh:none 建楼且短正文跳过额外变量模型时，没有写入会替本回合触发 ERA 同步。
+        if (turn.target) {
+          const aligned = async () => {
+            const selected = (await getVariables({ type: 'chat' }))?.ERAMetaData?.SelectedMks;
+            assertTarget();
+            const target = readTurnTarget();
+            return target?.mk && selected?.length === messageId + 1 && selected[messageId] === target.mk;
+          };
+          if (!(await aligned())) {
+            assertTarget();
+            if (!(await waitForManualSyncWriteDone('turn-before-settlement')) || !(await aligned())) {
+              throw new Error('当前回复与 ERA 账本尚未对齐，禁止封存');
+            }
+          }
+          assertTarget();
+          turn.target = readTurnTarget();
+        }
         await runScheduledCheck('wuxia-turn-completed', options);
         assertSettlementReady(budget);
         if (!turn.counted) {
