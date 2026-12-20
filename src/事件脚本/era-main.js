@@ -44,6 +44,7 @@
   const { getRumorScopeFromEventLocation, isLocationWithinRumorScope, normalizeLocationPath } =
     await import('./era-participant-entry.js');
   const { isSameLocationScope } = await import('../shared/locationPath.js');
+  const { locationMatcher } = await import('./era-manifest-index.js');
   const { reconcileWorldEventArchive, syncParticipationOutcomeStates } = await import('./era-world-events.js');
   const { needsEventRuntimeStateReset, resetLegacyEventRuntimeState } = await import('./era-runtime-state.js');
   const { buildFollowupCounterPlan, createSerialTaskQueue } = await import('./era-turn-queue.js');
@@ -52,6 +53,7 @@
   const {
     buildRelativeEventRebasePlan,
     getManifestEventCandidateKeys,
+    deferredEncountersAtScope,
     selectEarliestDiscoverableEventPerRegion,
     sortUnstartedEventsByTrigger,
   } = await import('./era-event-scheduler.js');
@@ -319,9 +321,8 @@
       const 未发生事件 = variables.stat_data.事件系统.未发生事件 || {};
       const 当前进行中事件 = variables.stat_data.事件系统.进行中事件 || {};
       const playerLocation = normalizeLocationPath(variables.stat_data.user数据?.所在位置);
-      const playerScopeIsOccupied = Object.keys(当前进行中事件).some(eventName =>
-        isSameLocationScope(playerLocation, eventDefinitions[eventName]?.事件地点),
-      );
+      const inPlayerScope = locationMatcher(eventManifest, playerLocation, eventDefinitions);
+      const playerScopeIsOccupied = Object.keys(当前进行中事件).some(inPlayerScope);
 
       let timeString = `${currentTime.年}年${currentTime.月}月${currentTime.日}日`;
       if (currentTime.时 !== undefined) {
@@ -379,7 +380,7 @@
           !hasRuntimeTriggerOverride &&
           !playerScopeIsOccupied &&
           isEventDiscoverable(currentTime, effectiveEventData, variables.stat_data, eventDefinitions, eventName) &&
-          isSameLocationScope(playerLocation, eventData.事件地点)
+          inPlayerScope(eventName)
         ) {
           logSuccess(`玩家在弹性窗口精确到达事件地点，提前启动 ${eventName}`);
           earlyEventsToStart.push(eventName);
@@ -467,9 +468,7 @@
 
       // 同一三级地点在同一检查周期命中的事件只启动最早一个。其余事件不进入
       // 进行中/参与状态，而是按相对首事件的原始时间差改写现有“未发生事件”桶。
-      const dueAtPlayerScope = eventsToStart.filter(eventName =>
-        isSameLocationScope(playerLocation, eventDefinitions[eventName]?.事件地点),
-      );
+      const dueAtPlayerScope = eventsToStart.filter(inPlayerScope);
       const sameScopeCandidates = [...new Set([...dueAtPlayerScope, ...earlyEventsToStart])];
       let rebasedFirstEventNames = [];
       let rebasedDeferredEventNames = new Set();
@@ -500,7 +499,10 @@
         const committedFirst = committedDueNames[0];
         admissionBlockedEventNames = new Set(sameScopeCandidates.filter(eventName => eventName !== committedFirst));
       } else if (sameScopeCandidates.length > 1) {
-        const rebasePlan = buildRelativeEventRebasePlan(sameScopeCandidates, eventDefinitions, currentTime);
+        admissionBlockedEventNames = deferredEncountersAtScope(sameScopeCandidates, eventDefinitions);
+        const rebasePlan = buildRelativeEventRebasePlan(
+          sameScopeCandidates.filter(name => !admissionBlockedEventNames.has(name)), eventDefinitions, currentTime,
+        );
         if (rebasePlan.firstEventName && Object.keys(rebasePlan.deferredConditions).length > 0) {
           await persistRelativeEventRebase(rebasePlan.deferredConditions);
           rebasedFirstEventNames = [rebasePlan.firstEventName];
@@ -810,7 +812,9 @@
         turn.expected = stat => !!stat &&
           Object.entries(updates).every(([key, value]) => stat.后续事件线索计数?.[key] === value) &&
           expiredKeys.every(key => stat.后续事件线索计数?.[key] === undefined && stat.后续事件线索?.[key] === undefined);
-        const result = await writeEraTransactionResult(counterOperations, `followup-counter-turn-${reason}`);
+        const result = await writeEraTransactionResult(counterOperations, `followup-counter-turn-${reason}`, {
+          verifyFinal: true,
+        });
         captureTaskGuard()();
         if (result.status === 'failed') {
           // 只有确认未执行时，下次完成请求才允许按原资格重新提交。
@@ -834,6 +838,8 @@
   // ==================== 初始化流程 ====================
   let eventDefinitions = {};
   let eventManifest = null;
+  let writeCursor = null;
+  const { classifyEventWrite } = await import('./era-event-write-filter.js');
   let isInitializing = false;
   let isInitialized = false;
   let isCheckingEvents = false;
@@ -885,7 +891,9 @@
     logError('串行事件任务失败', error);
   });
 
-  function enqueueEventWork(reason, work, strict = false, assertTarget = null) {
+  // 同一聊天分支的串行任务共享未核对凭据，防止部分落库后事件从待处理列表消失。
+  let settlementEvidence = {};
+  function enqueueEventWork(reason, work, strict = false, assertTarget = null, budget = null) {
     const context = resourceContext();
     const checkoutId = getPendingHistoryCheckoutJournal()?.transactionId;
     const isCurrent = () => isCurrentResourceContext(context) &&
@@ -896,6 +904,8 @@
         throw new Error('聊天、分支或检出事务已切换，拒绝执行旧事件任务');
       }
     };
+    guard.settlementEvidence = settlementEvidence;
+    guard.deadline = budget?.deadline;
     return enqueueSerialTask(async () => {
       log(`🧵 开始串行事件任务: ${reason}`);
       try {
@@ -1027,6 +1037,10 @@
     const strict = options.requireConfirmedSettlement;
     const budget = options.budget ?? { passes: 0, deadline: Date.now() + 40000 };
     if (strict) assertSettlementReady(budget);
+    const pending = captureTaskGuard().settlementEvidence?.pending;
+    if (pending && !(await pending.recheck())) {
+      throw new Error(`原事务 ${pending.transactionId} 的关键路径仍未确认，暂停重新结算`);
+    }
     if (!options.allowPendingHistoryCheckout && pauseForPendingHistoryCheckout(`scheduled:${reason}`)) return;
     if (activeTurnBarrier) {
       markPendingTurnEventCheck(reason);
@@ -1326,7 +1340,9 @@
 
   // ==================== 事件监听器 ====================
   function invalidateBranchWork() {
+    writeCursor = null;
     resourceEpoch++;
+    settlementEvidence = {};
     cancelWakeup();
     pendingCleanup = false;
     settlingRound = null;
@@ -1563,7 +1579,7 @@
           await runScheduledCheck(pendingCheckReason, options);
         }
         assertSettlementReady(budget);
-      }, true, assertTarget).then(() => {
+      }, true, assertTarget, budget).then(() => {
         assertTarget();
         if (pendingCheckReason || pendingCleanup || Date.now() >= budget.deadline) {
           throw new Error('事件尾随检查未稳定，禁止封存本回合历史节点');
@@ -1585,6 +1601,9 @@
   });
 
   eventOn('era:writeDone', async detail => {
+    if (!detail?.actions?.apiWrite || detail.actions.resync || detail.historyCheckout) {
+      writeCursor = null;
+    }
     if (isInitializing) {
       log('📝 初始化期间，跳过 era:writeDone 触发的检查');
       return;
@@ -1614,7 +1633,7 @@
       return;
     }
 
-    if (isResyncOnlyWriteDone(detail)) {
+    if (isResyncOnlyWriteDone(detail) && eventManifest?.encounterRewardVersion !== 1) {
       log('📝 检测到 ERA 纯同步 writeDone，跳过事件检查');
       return;
     }
@@ -1625,8 +1644,15 @@
     }
 
     // 监听器只登记请求。ERA 可能正等待监听器返回，不能在这里排队后反向等待它。
+    if (eventManifest?.encounterRewardVersion === 1) {
+      const result = classifyEventWrite(detail, eventManifest, { previous: writeCursor, definitions: eventDefinitions });
+      writeCursor = result.cursor;
+      if (!result.check) return;
+      pendingCleanup = true;
+      scheduleCheckEvents(`era-write-done:${result.source}`);
+      return;
+    }
     pendingCleanup = true;
-
     const eventRelevantApiWritePaths = getEventRelevantApiWritePaths(detail);
 
     if (detail?.actions?.apiWrite !== true) {

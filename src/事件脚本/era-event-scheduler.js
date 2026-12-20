@@ -3,6 +3,27 @@
 import { getSingleConditionTimeAnchor } from './era-event-schema.js';
 import { calculateTimeOffset, timeToTotalMinutes } from './era-utils.js';
 import { getLocationRegionPath } from '../shared/locationPath.js';
+import { EVENT_KIND, parseCanonicalEventKey } from '../shared/eventKey.js';
+import { getManifestIndex } from './era-manifest-index.js';
+
+// 有时间锚点的剧情继续按原窗口排程。无锚点奇遇保留原条件，下轮重新判断。
+export function deferredEncountersAtScope(names, definitions) {
+  const encounters = names.filter(name =>
+    parseCanonicalEventKey(name)?.kind === EVENT_KIND.ENCOUNTER &&
+    !getSingleConditionTimeAnchor(definitions[name]?.触发条件),
+  );
+  if (encounters.length < names.length) return new Set(encounters);
+  const needsSkill = condition => Boolean(
+    /^user数据\.(?:功法|武功)\./u.test(condition?.变量) ||
+    ['全部', '任一'].some(key => Array.isArray(condition?.[key]) && condition[key].some(needsSkill)),
+  );
+  // 先处理入门机会，再处理依赖已学功法的进阶机会。其余按 runtimeKey 稳定排序。
+  encounters.sort();
+  encounters.sort((a, b) =>
+    Number(needsSkill(definitions[a]?.触发条件)) - Number(needsSkill(definitions[b]?.触发条件)),
+  );
+  return new Set(encounters.slice(1));
+}
 
 function isPlainObject(value) {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -39,16 +60,13 @@ export function getManifestEventCandidateKeys(manifest, currentTime, statData) {
   const candidates = new Set();
   addThroughHour(candidates, Array.isArray(indexes.byTrigger) ? indexes.byTrigger : [], currentHour);
   addThroughHour(candidates, Array.isArray(indexes.byDiscovery) ? indexes.byDiscovery : [], currentHour);
-  const conditionalKeys = Array.isArray(indexes.conditional)
-    ? indexes.conditional
-    : (manifest.events || []).filter(entry => entry?.conditional).map(entry => entry.runtimeKey);
-  conditionalKeys.forEach(key => candidates.add(typeof key === 'string' ? key : key?.runtimeKey));
+  const { entryByKey, conditionalKeys } = getManifestIndex(manifest);
+  conditionalKeys.forEach(key => candidates.add(key));
 
   const completed = statData?.事件系统?.已完成事件 || {};
   const expired = statData?.事件系统?.已失效事件 || {};
   const active = statData?.事件系统?.进行中事件 || {};
   const unstarted = statData?.事件系统?.未发生事件 || {};
-  const entryByKey = new Map((manifest.events || []).map(entry => [entry.runtimeKey, entry]));
   for (const key of Object.keys(active)) candidates.add(key);
   // 稀疏未来状态通常不保存完整未发生列表，但相对时间平移后的少量事件会把
   // 新触发条件写回这个现有桶。它们必须在脚本重载后继续参与候选检查。

@@ -1,12 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { eventEmitMock } from '../武侠/test/setup';
-import { writeDirectChatVariablesResult, writeEraTransaction, writeEraTransactionResult } from './era-write-helper.js';
+import { buildTransactionExpectation, writeDirectChatVariablesResult, writeEraTransaction, writeEraTransactionResult } from './era-write-helper.js';
 import { HISTORY_EVENT_FORENSICS_STORAGE_KEY } from '../shared/historyEventForensics';
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const RECENT_SIGNATURE_TTL_FOR_TEST = 3001;
 
 describe('writeEraTransaction', () => {
+  it('事务模拟只复制写入路径，跳过历史账本，后续克隆失败也不污染原数据', () => {
+    const stat_data = { 玩家: { 包裹: { 酒: 2 } }, NPC: { 未改: true } };
+    const original = { stat_data, get EditLogs(): never { throw Error('不应访问账本'); } };
+    const op = { type: 'update', payload: { 玩家: { 包裹: { 酒: 1 } } } };
+    const { expectedStat } = buildTransactionExpectation(original, [op]);
+    expect(expectedStat.NPC).toBe(stat_data.NPC);
+    expect(expectedStat.玩家.包裹.酒).toBe(1);
+    expect(() => buildTransactionExpectation(original, [op, { type: 'insert', payload: { 非法: BigInt(1) } }])).toThrow();
+    expect(stat_data.玩家.包裹.酒).toBe(2);
+  });
   let variables: any;
 
   beforeEach(() => {

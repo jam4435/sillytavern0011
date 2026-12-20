@@ -1,5 +1,6 @@
 import { log, logWarning } from './era-utils.js';
 import { captureTaskGuard } from './era-task-context.js';
+import { buildSettlementProof, resolveSettlementKeys } from './era-settlement-proof.js';
 import {
   getHistoryEventMessageContext,
   recordHistoryEventForensics,
@@ -29,11 +30,7 @@ function isPlainObject(value) {
 
 function cloneJson(value) {
   if (value === undefined) return undefined;
-  try {
-    return JSON.parse(JSON.stringify(value));
-  } catch {
-    return value;
-  }
+  return JSON.parse(JSON.stringify(value));
 }
 
 function stableStringify(value) {
@@ -299,25 +296,32 @@ function normalizeTransactionOperation(operation) {
   };
 }
 
-function buildTransactionExpectation(currentVariables, operations) {
-  const expectedVariables = cloneJson(currentVariables || {});
-  if (!isPlainObject(expectedVariables.stat_data)) {
-    expectedVariables.stat_data = {};
+// 模拟器仅改写补丁覆盖的对象。完整历史账本和未触碰的兄弟分支始终只读。
+function detachPatchParents(target, patch) {
+  for (const [key, value] of Object.entries(patch)) {
+    if (!Object.hasOwn(target, key) || !isPlainObject(value) || !isPlainObject(target[key])) continue;
+    target[key] = { ...target[key] };
+    detachPatchParents(target[key], value);
   }
+}
+
+export function buildTransactionExpectation(currentVariables, operations) {
+  const expectedStat = { ...currentVariables?.stat_data };
 
   const effectiveOperations = [];
   for (const operation of operations) {
-    const effectivePatch = buildEffectivePatch(operation.type, expectedVariables.stat_data, operation.payload);
+    const effectivePatch = buildEffectivePatch(operation.type, expectedStat, operation.payload);
     if (!effectivePatch) continue;
     effectiveOperations.push({
       type: operation.type,
       payload: effectivePatch,
     });
-    applyPatchToStat(expectedVariables.stat_data, operation.type, effectivePatch);
+    detachPatchParents(expectedStat, effectivePatch);
+    applyPatchToStat(expectedStat, operation.type, effectivePatch);
   }
 
   return {
-    expectedStat: expectedVariables.stat_data,
+    expectedStat,
     effectiveOperations,
   };
 }
@@ -585,7 +589,7 @@ export async function waitForManualSyncWriteDone(reason, timeoutMs = 5000) {
   });
 }
 
-async function rereadTransactionState(expectedStat, effectiveOperations, reason, assertContext) {
+async function rereadTransactionState(expectedStat, effectiveOperations, reason, assertContext, proof) {
   assertContext();
   let latestMessage = null;
   try {
@@ -596,7 +600,8 @@ async function rereadTransactionState(expectedStat, effectiveOperations, reason,
 
   const latestVariables = await getVariables({ type: 'chat' });
   assertContext();
-  const persisted = transactionExpectationMatches(latestVariables?.stat_data || {}, expectedStat, effectiveOperations);
+  const persisted = proof ? proof(latestVariables?.stat_data).length === 0 :
+    transactionExpectationMatches(latestVariables?.stat_data || {}, expectedStat, effectiveOperations);
   const messageWritten = transactionBlocksWritten(latestMessage, effectiveOperations);
   return { persisted, messageWritten, latestMessage, latestVariables };
 }
@@ -620,8 +625,42 @@ function traceEventTransaction(stage, { transactionId, reason, operations, vars,
   }
 }
 
+// 串行队列在再次扫描事件前先核对原目标。不得用已部分更新的 stat 重算奖励或扣减。
+function rememberSettlement(holder, transactionId, signature, proof, assertContext) {
+  const clear = () => {
+    if (holder?.pending === pending) delete holder.pending;
+  };
+  const pending = {
+    transactionId,
+    async recheck() {
+      assertContext();
+      const variables = await getVariables({ type: 'chat' });
+      assertContext();
+      if (proof(variables?.stat_data).length) return false;
+      unconfirmedSignatures.delete(signature);
+      markDone(signature);
+      clear();
+      return true;
+    },
+  };
+  if (holder) holder.pending = pending;
+  return clear;
+}
+
 export async function writeEraTransactionResult(operations, reason = 'era-transaction', options = {}) {
   const assertContext = captureWriteGuard();
+  const task = captureTaskGuard();
+  const remaining = limit => Math.max(0, Math.min(limit, (task.deadline ?? Infinity) - Date.now()));
+  let syncRequested = false;
+  const syncOnce = async () => {
+    const syncMs = remaining(options.syncTimeoutMs ?? 5000);
+    assertContext();
+    if (syncRequested || syncMs <= 0) return;
+    syncRequested = true;
+    await waitForManualSyncWriteDone(reason, syncMs);
+    assertContext();
+  };
+  if (options.verifyFinal && task.settlementEvidence?.pending) return { status: 'unconfirmed' };
   const normalizedOperations = (Array.isArray(operations) ? operations : [])
     .map(normalizeTransactionOperation)
     .filter(Boolean);
@@ -632,6 +671,11 @@ export async function writeEraTransactionResult(operations, reason = 'era-transa
 
   const currentVariables = await getVariables({ type: 'chat' });
   assertContext();
+  if (options.verifyFinal) {
+    for (const operation of normalizedOperations) {
+      operation.payload = resolveSettlementKeys(currentVariables?.stat_data, operation.payload);
+    }
+  }
   const context = getTransactionContext();
   const makeSignature = value => stableStringify({ context: stableStringify(value), operations: normalizedOperations });
   const transactionSignature = makeSignature(context);
@@ -678,11 +722,17 @@ export async function writeEraTransactionResult(operations, reason = 'era-transa
     transactionSignature,
     operations: effectiveOperations,
   };
+  const proof = options.verifyFinal ? buildSettlementProof(expectedStat, effectiveOperations) : null;
+  const waitMs = remaining(options.timeoutMs ?? 20000);
+  if (!waitMs && task.deadline <= Date.now()) throw new Error('结算预算已耗尽，拒绝派发新事务');
 
   traceEventTransaction('era-transaction-before', {
     transactionId, reason, operations: effectiveOperations, vars: currentVariables, stat: beforeStatData,
   });
   markPending(signature, context.chatId);
+  const clearEvidence = proof
+    ? rememberSettlement(task.settlementEvidence, transactionId, signature, proof, assertContext)
+    : () => {};
   const startedAt = Date.now();
   try {
     assertContext();
@@ -690,22 +740,34 @@ export async function writeEraTransactionResult(operations, reason = 'era-transa
       transactionId,
       transactionSignature,
       detail,
-      options.timeoutMs ?? 20000,
+      waitMs,
       options.timeoutMessage ?? `ERA 事务写入完成信号超时: ${reason}`,
     );
     assertContext();
-    const finalVariables = await getVariables({ type: 'chat' });
+    let finalVariables = await getVariables({ type: 'chat' });
     assertContext();
-    // 仅诊断 ACK 后的实际字段差异：此阶段不改变确认结果，也不触发补偿事务。
-    if (!transactionExpectationMatches(finalVariables?.stat_data || {}, expectedStat, effectiveOperations)) {
+    // 通用写入维持只读诊断。仅确定性业务事务允许一次带 syncId 的同步，永不补写。
+    const mismatches = proof?.(finalVariables?.stat_data);
+    if (proof ? mismatches.length : !transactionExpectationMatches(finalVariables?.stat_data || {}, expectedStat, effectiveOperations)) {
       recordHistoryEventForensics('era-transaction-ack-readback-mismatch', {
         ...getHistoryEventMessageContext(finalVariables),
         transactionId,
         reason,
         signatureHash,
         operationCount: effectiveOperations.length,
+        ...(proof ? { paths: mismatches.slice(0, 20) } : {}),
       });
-      logWarning(`ERA 事务 ACK 已收到，但即时回读与预期不一致（只读诊断）: ${reason}`);
+      logWarning(`ERA 事务 ACK 已收到，但即时回读与预期不一致: ${reason}`);
+      if (proof) {
+        await syncOnce();
+        finalVariables = await getVariables({ type: 'chat' });
+        assertContext();
+        if (proof(finalVariables?.stat_data).length) {
+          releasePending(signature);
+          unconfirmedSignatures.set(signature, context.chatId);
+          return { status: 'unconfirmed' };
+        }
+      }
     }
     assertContext();
     await emitConfirmedEraVariableWriteDone({
@@ -724,6 +786,7 @@ export async function writeEraTransactionResult(operations, reason = 'era-transa
       stat: finalVariables?.stat_data, confirmation: writeDoneDetail,
     });
     markDone(signature);
+    clearEvidence();
     log(`ERA 事务写入完成: ${reason}`);
     return { status: 'confirmed' };
   } catch (error) {
@@ -747,10 +810,11 @@ export async function writeEraTransactionResult(operations, reason = 'era-transa
     logWarning(`ERA 事务结果未知，开始回读消息与最终变量: ${reason}`, error);
     let reread;
     try {
-      reread = await rereadTransactionState(expectedStat, effectiveOperations, reason, assertContext);
+      reread = await rereadTransactionState(expectedStat, effectiveOperations, reason, assertContext, proof);
       if (error?.eraWriteNotApplied === true && reread.latestMessage && !reread.messageWritten &&
         deepEqual(reread.latestVariables?.stat_data || {}, beforeStatData)) {
         releasePending(signature);
+        clearEvidence();
         logWarning(`ERA 明确报告未执行且回读无变化，可手动重试: ${reason}`, error);
         return { status: 'failed' };
       }
@@ -762,11 +826,9 @@ export async function writeEraTransactionResult(operations, reason = 'era-transa
         if (!reread.persisted) {
           // 消息变量块已经落下时，必须等待 ERA 同一笔同步真正结束后再回读。
           // 超时也只读最终状态，不自动重放不确定的事务。
-          assertContext();
-          await waitForManualSyncWriteDone(reason, options.syncTimeoutMs ?? 5000);
-          assertContext();
-          reread = await rereadTransactionState(expectedStat, effectiveOperations, reason, assertContext);
-        } else {
+          await syncOnce();
+          reread = await rereadTransactionState(expectedStat, effectiveOperations, reason, assertContext, proof);
+        } else if (!proof) {
           // 最终 stat 已可直接证明落地；后台同步仅用于对齐 ERA，不阻塞确认。
           try {
             assertContext();
@@ -810,6 +872,7 @@ export async function writeEraTransactionResult(operations, reason = 'era-transa
           confirmation: { message_id: reread.latestMessage?.message_id ?? null },
         });
         markDone(signature);
+        clearEvidence();
         return { status: 'confirmed' };
       }
 

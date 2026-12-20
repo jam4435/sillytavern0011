@@ -16,6 +16,7 @@ import {
 } from './era-utils.js';
 import { normalizeParticipantEventDefinition } from './era-participant-entry.js';
 import { getGeneratedEventDataProvider } from './era-event-data-provider.js';
+import { getManifestIndex } from './era-manifest-index.js';
 import { notifyEvent } from './era-notifications.js';
 import { looksLikeEventEntryName } from '../shared/eventKey.js';
 
@@ -49,7 +50,7 @@ function isWorldbookDebugProviderEnabled() {
 }
 
 function normalizeGeneratedDefinitions(definitions, manifest) {
-  const metadataByKey = new Map(manifest.events.map(event => [event.runtimeKey, event]));
+  const { entryByKey: metadataByKey } = getManifestIndex(manifest);
   const normalizedDefinitions = {};
   for (const [runtimeKey, eventData] of Object.entries(definitions)) {
     const manifestEntry = metadataByKey.get(runtimeKey);
@@ -60,7 +61,10 @@ function normalizeGeneratedDefinitions(definitions, manifest) {
     }
     const normalized = normalizeParticipantEventDefinition(runtimeKey, eventData, { kind: manifestEntry.kind });
     if (!normalized.valid) throw new Error(normalized.errors.join('\n'));
-    normalizedDefinitions[runtimeKey] = attachEventMetadata(normalized.data, descriptor);
+    normalizedDefinitions[runtimeKey] = attachEventMetadata(normalized.data, {
+      ...descriptor,
+      skillNames: manifest.skillNames,
+    });
   }
   return normalizedDefinitions;
 }
@@ -77,6 +81,7 @@ export async function loadEventManifest(options = {}) {
  * Production loader.  The worldbook path is available only through the
  * explicit `era_event_data_provider=worldbook` debug switch.
  */
+/** @param {string[] | null} runtimeKeys */
 export async function loadEventDefinitions(runtimeKeys = null, options = {}) {
   if (isWorldbookDebugProviderEnabled() && !options.provider) {
     logWarning('事件数据使用显式 worldbook 调试回退；生产环境请清除 era_event_data_provider');

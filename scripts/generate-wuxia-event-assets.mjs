@@ -13,6 +13,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { parse as parseYaml } from 'yaml';
 import { buildOpeningEventSummary } from './lib/wuxia-event-summary.mjs';
+import { validateEncounterSource } from './lib/wuxia-encounter-contract.mjs';
 import {
   getSingleConditionTimeAnchor,
   isPureTimeTrigger,
@@ -30,6 +31,9 @@ import {
 import { totalHoursToWuxiaCalendarTime, wuxiaCalendarTimeToTotalHours } from '../src/shared/wuxiaCalendar.js';
 
 const root = process.cwd();
+const skillNames = new Set(
+  JSON.parse(fs.readFileSync(path.join(root, 'src/武侠/data/_合并后功法.json'), 'utf8')).功法.map(skill => skill.功法名称),
+);
 const sourceRoot = path.join(root, '世界书');
 const outputRoot = path.join(root, 'src', '事件脚本', 'generated', 'event-data');
 const openingEventSummaryPath = path.join(root, 'src', '武侠', 'data', '事件信息汇总.json');
@@ -321,6 +325,7 @@ function collectEvents() {
     const runtimeKey = descriptor.runtimeKey;
     if (keys.has(runtimeKey)) throw new Error(`runtimeKey 冲突: ${runtimeKey} (${sourceName})`);
     const parsed = parseYaml(fs.readFileSync(filePath, 'utf8'));
+    if (descriptor.kind === EVENT_KINDS.encounter) validateEncounterSource(runtimeKey, parsed, skillNames);
     const eventData = normalizeEventData(runtimeKey, descriptor, parsed);
     const triggerCondition = eventData.触发条件;
     const triggerTime = getSingleConditionTimeAnchor(triggerCondition);
@@ -547,6 +552,8 @@ function writeAssets(events, unresolvedReferences) {
     .sort((a, b) => a.endHour - b.endHour || a.order - b.order)
     .map(event => ({ hour: event.endHour, runtimeKey: event.runtimeKey }));
   const manifest = {
+    skillNames: [...skillNames].sort(),
+    encounterRewardVersion: 1,
     schemaVersion: 1,
     eventRuntimeKeyVersion: RUNTIME_KEY_VERSION,
     eventCount: manifestEvents.length,
@@ -584,6 +591,12 @@ function writeAssets(events, unresolvedReferences) {
 
 function main() {
   const { events, unresolvedReferences } = collectEvents();
+  const encounters = events.filter(event => event.kind === EVENT_KINDS.encounter);
+  if (encounters.length < 18) throw new Error(`奇遇数量不足，预期至少 18 条，实际 ${encounters.length} 条`);
+  if (process.argv.includes('--validate-only')) {
+    console.log(`仅校验通过：${events.length} 条事件，${encounters.length} 条奇遇，未写入资产`);
+    return;
+  }
   const manifest = writeAssets(events, unresolvedReferences);
   const openingEventSummary = writeOpeningEventSummary(events);
   const followupLocationSources = writeFollowupLocationIndex(events);

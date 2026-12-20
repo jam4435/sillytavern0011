@@ -3,12 +3,27 @@ import { describe, expect, it } from 'vitest';
 import {
   buildEventScheduleState,
   buildRelativeEventRebasePlan,
+  deferredEncountersAtScope,
   getManifestEventCandidateKeys,
   selectEarliestDiscoverableEventPerRegion,
   sortUnstartedEventsByTrigger,
 } from './era-event-scheduler.js';
 
 describe('manifest event scheduler', () => {
+  it('同地无时间奇遇每次只放行一条，进阶功法留到入门之后，定时剧情优先', () => {
+    const first = '奇遇事件-神雕-神雕引路起重剑';
+    const next = '奇遇事件-神雕-山洪巨浪炼重剑';
+    const defs = {
+      [first]: { 触发条件: { 变量: '角色数据.神雕.好感', 大于等于: 60 } },
+      [next]: { 触发条件: { 全部: [{ 变量: 'user数据.功法.玄铁剑法.掌握程度', 存在: true }] } },
+    };
+    expect([...deferredEncountersAtScope([next, first], defs)]).toEqual([next]);
+    expect([...deferredEncountersAtScope([first, next], defs)]).toEqual([next]);
+    expect([...deferredEncountersAtScope([next], defs)]).toEqual([]);
+    expect([...deferredEncountersAtScope(['定时剧情', first], defs)]).toEqual([first]);
+    const pair = ['奇遇事件-天龙-琅嬛福地拜玉像', '奇遇事件-天龙-无量松林捕朱蛤'];
+    expect([...deferredEncountersAtScope(pair, {})]).toEqual([pair[0]]);
+  });
   const manifest = {
     events: [
       { runtimeKey: '已完成', triggerHour: 10, discoveryHour: 0 },

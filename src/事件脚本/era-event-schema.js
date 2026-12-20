@@ -1,4 +1,6 @@
 // Shared event-definition normalization and condition evaluation.
+import { normalizePlayerRewards } from './era-encounter-rewards.js';
+import { EVENT_KIND, parseCanonicalEventKey } from '../shared/eventKey.js';
 
 const VARIABLE_OPERATORS = ['等于', '不等于', '大于', '大于等于', '小于', '小于等于', '存在', '不存在'];
 
@@ -82,11 +84,52 @@ export function isPureTimeTrigger(condition) {
   return isLegacyTimeTrigger(condition) || (isEventPlainObject(condition) && isTimeObject(condition.时间));
 }
 
-function readRelativePath(root, rawPath) {
-  const path = String(rawPath || '')
+export const REALMS = Object.freeze(['不入流', '三流', '二流', '一流', '宗师', '绝顶', '陆地神仙']);
+const REALM_PATH = 'user数据.境界.大境界';
+
+function conditionPath(rawPath) {
+  return String(rawPath || '')
     .trim()
-    .replace(/^stat_data\.?/, '');
+    .replace(/^stat_data\.?/, '')
+    .replace(/^user数据\.武功\./, 'user数据.功法.');
+}
+
+export function eventVariableDependencies(rawPath) {
+  const path = conditionPath(rawPath);
+  if (!path) return [];
+  if (path === REALM_PATH) return ['user数据.境界'];
+  const relation = path.match(/^(角色数据\.[^.]+)\.好感$/);
+  if (relation) return [relation[1] + '.关系网', 'user数据.用户名'];
+  if (/^user数据\.功法\.[^.]+\.掌握程度$/.test(path)) return [path.slice(0, -'.掌握程度'.length)];
+  return [path];
+}
+
+function readRelativePath(root, rawPath) {
+  const path = conditionPath(rawPath);
   if (!path) return { exists: true, value: root };
+  const missing = { exists: false, value: undefined };
+  if (path === REALM_PATH) {
+    const realm = root.user数据?.境界;
+    const name = typeof realm === 'string' ? realm.trim().replace(/-?(初期|中期|后期|圆满)$/, '') : realm?.大境界;
+    return REALMS.includes(name) ? { exists: true, value: name } : missing;
+  }
+  const relation = path.match(/^角色数据\.([^.]+)\.好感$/);
+  if (relation) {
+    const network = root.角色数据?.[relation[1]]?.关系网;
+    if (!isEventPlainObject(network)) return missing;
+    const username = root.user数据?.用户名;
+    const key = [typeof username === 'string' && username.trim(), 'User', '玩家']
+      .find(name => name && Object.hasOwn(network, name));
+    if (!key) return missing;
+    const raw = network[key];
+    const score = typeof raw === 'string' ? raw.split('/').at(-1).trim() : raw;
+    if (typeof score !== 'number' && !(typeof score === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(score))) return missing;
+    return Number.isFinite(Number(score)) ? { exists: true, value: Number(score) } : missing;
+  }
+  const skill = path.match(/^user数据\.功法\.([^.]+)\.掌握程度$/);
+  if (skill && typeof root.user数据?.功法?.[skill[1]] === 'string') {
+    return { exists: true, value: root.user数据.功法[skill[1]] };
+  }
 
   let value = root;
   for (const segment of path.split('.').filter(Boolean)) {
@@ -94,16 +137,22 @@ function readRelativePath(root, rawPath) {
     if (!Object.prototype.hasOwnProperty.call(value, segment)) return { exists: false, value: undefined };
     value = value[segment];
   }
+  if (/^user数据\.包裹\.[^.]+$/.test(path) && !(Number(value?.数量) > 0)) return missing;
   return { exists: true, value };
 }
 
 function evaluateVariableCondition(condition, statData, readVariable) {
-  const actual = typeof readVariable === 'function'
+  let actual = typeof readVariable === 'function'
     ? readVariable(condition.变量, () => readRelativePath(statData || {}, condition.变量))
     : readRelativePath(statData || {}, condition.变量);
   const operator = VARIABLE_OPERATORS.find(key => Object.prototype.hasOwnProperty.call(condition, key));
   if (!operator) return false;
-  const expected = condition[operator];
+  let expected = condition[operator];
+  if (conditionPath(condition.变量) === REALM_PATH && !['存在', '不存在'].includes(operator)) {
+    if (!actual.exists || !REALMS.includes(actual.value) || !REALMS.includes(expected)) return false;
+    actual = { exists: true, value: REALMS.indexOf(actual.value) };
+    expected = REALMS.indexOf(expected);
+  }
 
   switch (operator) {
     case '等于':
@@ -198,6 +247,15 @@ export function validateAndNormalizeEventDefinition(eventName, eventData) {
   const errors = eventData.触发条件 === undefined
     ? []
     : validateEventCondition(eventData.触发条件, `事件 ${eventName}.触发条件`);
+  if (parseCanonicalEventKey(eventName)?.kind === EVENT_KIND.ENCOUNTER) {
+    try {
+      normalizePlayerRewards(eventData);
+    } catch (error) {
+      errors.push(eventName + ': ' + error.message);
+    }
+  } else if (Object.hasOwn(eventData, '玩家奖励')) {
+    errors.push(eventName + ' 仅奇遇事件可设置玩家奖励');
+  }
   if (eventData.事件结束时间 !== undefined && !isTimeObject(eventData.事件结束时间)) {
     errors.push(`事件 ${eventName}.事件结束时间 不是有效时间`);
   }

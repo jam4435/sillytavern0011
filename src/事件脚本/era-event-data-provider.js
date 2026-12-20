@@ -6,6 +6,7 @@
 // next to the script entry (event-data/*). Consumers may override this URL
 // for a CDN or an unpacked development directory.
 import { EVENT_RUNTIME_KEY_VERSION } from '../shared/eventKey.js';
+import { getManifestIndex } from './era-manifest-index.js';
 import { wuxiaCalendarTimeToTotalHours } from '../shared/wuxiaCalendar.js';
 
 const DEFAULT_EVENT_DATA_BASE_URL = './event-data/';
@@ -140,8 +141,8 @@ export class GeneratedEventDataProvider {
 
   async loadDefinitions(runtimeKeys = []) {
     const manifest = await this.loadManifest();
-    const requested = runtimeKeys == null ? manifest.events.map(event => event.runtimeKey) : [...runtimeKeys];
-    const eventMap = new Map(manifest.events.map(event => [event.runtimeKey, event]));
+    const { entryByKey: eventMap } = getManifestIndex(manifest);
+    const requested = runtimeKeys == null ? eventMap.keys() : runtimeKeys;
     const byShard = new Map();
     for (const runtimeKey of requested) {
       const metadata = eventMap.get(runtimeKey);

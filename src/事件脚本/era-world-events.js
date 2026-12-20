@@ -1,4 +1,5 @@
-import { getEndTime, getEventParticipationKeys, isOrdinaryEvent } from './era-utils.js';
+import { EVENT_KIND, getEndTime, getEventParticipationKeys, isEventKind, isOrdinaryEvent } from './era-utils.js';
+import { normalizePlayerRewards } from './era-encounter-rewards.js';
 import { writeDirectDelete, writeDirectInsert, writeDirectUpdate, writeEraTransaction } from './era-write-helper.js';
 import { haveEventDiffsChanged, hasEventOutcomeChanged, isWorldEventRecord } from '../shared/worldEventContext';
 
@@ -56,6 +57,21 @@ function buildLegacyCompletedUnknownEnding(eventData) {
   return `${LEGACY_COMPLETED_UNKNOWN_PREFIX}${getEventSummary(eventData)}`;
 }
 
+// 仅用于比较，绝不写回。让新旧奇遇共用同一份奖励语义，并沿用共享比较器的键排序。
+function comparableEncounter(source) {
+  const npcOnly = action => {
+    const diff = { ...source[action] };
+    delete diff.user数据;
+    return diff;
+  };
+  return {
+    ...source,
+    insert: { 角色数据: npcOnly('insert'), 玩家奖励: normalizePlayerRewards(source) ?? {} },
+    update: npcOnly('update'),
+    delete: npcOnly('delete'),
+  };
+}
+
 export function buildParticipationOutcomeSyncPlan(eventDefinitions, statData) {
   const participation = isPlainObject(statData?.参与事件) ? statData.参与事件 : {};
   const existingStatuses = isPlainObject(statData?.前端变量?.事件结局状态) ? statData.前端变量.事件结局状态 : {};
@@ -69,10 +85,13 @@ export function buildParticipationOutcomeSyncPlan(eventDefinitions, statData) {
     const found = findParticipationEntry(participation, eventName);
     if (!found) continue;
 
+    const encounter = isEventKind(eventData, EVENT_KIND.ENCOUNTER);
+    const entry = encounter ? comparableEncounter(found.entry) : found.entry;
+    const definition = encounter ? comparableEncounter(eventData) : eventData;
     let ending = found.entry.结局.trim();
     let status;
     if (!ending) {
-      if (haveEventDiffsChanged(found.entry, eventData)) {
+      if (haveEventDiffsChanged(entry, definition)) {
         ending = buildLegacyActiveUnknownEnding(eventData);
         status = EVENT_OUTCOME_STATUS.UNKNOWN;
       } else {
@@ -86,7 +105,7 @@ export function buildParticipationOutcomeSyncPlan(eventDefinitions, statData) {
     ) {
       status = EVENT_OUTCOME_STATUS.UNKNOWN;
     } else {
-      status = hasEventOutcomeChanged({ ...found.entry, 结局: ending }, eventData)
+      status = hasEventOutcomeChanged({ ...entry, 结局: ending }, definition)
         ? EVENT_OUTCOME_STATUS.DIVERGED
         : EVENT_OUTCOME_STATUS.ORIGINAL;
     }

@@ -12,6 +12,7 @@ import {
   getEndTime,
   hasParticipationEntry,
   getParticipationEntry,
+  getEventMetadata,
   buildInvalidParticipationDeletePatch,
   buildParticipationDeletePatch,
   isDebutEvent,
@@ -32,6 +33,7 @@ import { buildParticipantEntryPlan } from './era-participant-entry.js';
 import { buildDebutShellRecoveryPatch, isDebutShellRecoveryApplied } from './era-debut-shell.js';
 import { isSameLocationScope } from '../shared/locationPath.js';
 import { EVENT_KIND, parseCanonicalEventKey } from '../shared/eventKey.js';
+import { buildPlayerRewardOperations, encounterSkillSet, normalizePlayerRewards } from './era-encounter-rewards.js';
 import {
   getEventSummary,
   buildWorldEventRecord,
@@ -97,6 +99,7 @@ function applyOpeningCharacterDelta(statData, eventData, eventName, gameTime) {
     const delta = eventData?.[action];
     if (!isPlainObject(delta)) continue;
     for (const [characterName, characterPatch] of Object.entries(delta)) {
+      if (characterName === 'user数据') continue;
       if (action !== 'insert' && !statData.角色数据[characterName]) {
         logWarning(`开局历史事件 ${eventName} 的角色 ${characterName} 不存在，跳过 ${action}`);
         continue;
@@ -356,7 +359,7 @@ function getInitialParticipationActionDiff(eventData, actionKey, eventName) {
   if (!isPlainObject(delta)) return {};
 
   return Object.fromEntries(
-    Object.entries(delta).map(([characterName, characterDelta]) => [
+    Object.entries(delta).filter(([name]) => name !== 'user数据').map(([characterName, characterDelta]) => [
       characterName,
       // 这里只快照参与事件的差分，不写入角色数据；等事件结算时再按该事件实际结束日期补齐前缀。
       normalizeCharacterDeltaForEvent(characterDelta, eventName, undefined, false),
@@ -370,6 +373,7 @@ function mergeEventActionDelta(mergedDiff, actionKey, delta, eventName, statData
   }
 
   for (const charName in delta) {
+    if (charName === 'user数据') continue;
     const characterExists = !!statData.角色数据?.[charName];
     const willExistAfterInsert = actionKey !== 'insert' && !!mergedDiff.insert?.[charName];
     if (actionKey !== 'insert' && !characterExists && !willExistAfterInsert) {
@@ -842,6 +846,7 @@ export async function batchExpireEvents(eventNames, eventDefinitions) {
       { type: 'delete', payload: { 事件系统: { 未发生事件: unstartedDeletes } } },
     ],
     `batch-expire-${uniqueEventNames.length}`,
+    { verifyFinal: true },
   );
   if (committed) logSuccess(`已将 ${uniqueEventNames.length} 个条件事件归档为失效:`, uniqueEventNames);
   return committed;
@@ -991,7 +996,11 @@ function buildPlayerParticipationDescription(eventName, eventData, actualEndTime
 
 export function buildPlayerParticipationEntry(eventName, eventData, currentTime, actualEndTime) {
   const branchMarkers = normalizeBranchMarkers(eventData?.分支标记);
+  const rewards = parseCanonicalEventKey(eventName)?.kind === EVENT_KIND.ENCOUNTER
+    ? normalizePlayerRewards(eventData, encounterSkillSet(getEventMetadata(eventData)?.skillNames))
+    : undefined;
   return {
+    ...(rewards ? { 玩家奖励: rewards } : {}),
     描述: buildPlayerParticipationDescription(eventName, eventData, actualEndTime),
     结局: getEventSummary(eventData),
     ...(typeof eventData?.事件地点 === 'string' && eventData.事件地点.trim()
@@ -1143,6 +1152,7 @@ export async function batchEndEvents(eventNames, eventDefinitions, options = {})
     const currentVars = await getVariables({ type: 'chat' });
     const statData = await prepareSettlementBranchSnapshots(eventNames, eventDefinitions, currentVars.stat_data);
     const 参与事件 = statData.参与事件 || {};
+    const rewardsByEvent = new Map();
 
     const 合并后的差分 = {
       insert: {},
@@ -1171,6 +1181,11 @@ export async function batchEndEvents(eventNames, eventDefinitions, options = {})
       const participationEntry = hasParticipationEntry(参与事件, eventName)
         ? getParticipationEntry(参与事件, eventName)
         : null;
+      if (participationEntry && parseCanonicalEventKey(eventName)?.kind === EVENT_KIND.ENCOUNTER &&
+          !Object.hasOwn(statData.事件系统?.已完成事件 || {}, eventName)) {
+        const rewards = normalizePlayerRewards(participationEntry, encounterSkillSet(getEventMetadata(eventData)?.skillNames));
+        if (rewards && Object.keys(rewards).length) rewardsByEvent.set(eventName, rewards);
+      }
       const biographyDateTime = resolveEventSettlementGameTime(eventName, eventData, statData);
       const frozenMarkers = isPlainObject(statData?.前端变量?.事件结算进度?.[eventName]?.分支标记)
         ? normalizeBranchMarkers(statData.前端变量.事件结算进度[eventName].分支标记)
@@ -1237,7 +1252,7 @@ export async function batchEndEvents(eventNames, eventDefinitions, options = {})
       eventNames.filter(name => isPlainObject(statData.前端变量?.事件结算进度?.[name]))
         .map(name => [name, {}]),
     );
-    const settlementOperations = [];
+    const settlementOperations = buildPlayerRewardOperations(statData.user数据, [...rewardsByEvent.values()]);
     for (const actionKey of EVENT_DIFF_ACTIONS) {
       if (Object.keys(合并后的差分[actionKey]).length > 0) {
         settlementOperations.push({
@@ -1302,7 +1317,9 @@ export async function batchEndEvents(eventNames, eventDefinitions, options = {})
         type: 'delete', payload: { 前端变量: { 事件结算进度: settlementProgressDeletes } },
       });
     }
-    const committed = await writeEraTransaction(settlementOperations, `batch-end-events-${eventNames.length}`);
+    const committed = await writeEraTransaction(settlementOperations, `batch-end-events-${eventNames.length}`, {
+      verifyFinal: true,
+    });
     if (!committed) {
       throw new Error('事件结算 ERA 事务未能确认提交');
     }

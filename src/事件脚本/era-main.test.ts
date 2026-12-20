@@ -80,6 +80,7 @@ vi.mock('./era-turn-queue.js', () => ({
 }));
 
 vi.mock('./era-event-scheduler.js', () => ({
+  deferredEncountersAtScope: () => new Set(),
   buildRelativeEventRebasePlan: vi.fn(() => ({
     firstEventName: null,
     orderedEventNames: [],
@@ -1575,6 +1576,30 @@ describe('ERA 主线初始化控制', () => {
     await expect(completeTurnEventsAndWait(identity, 1000)).rejects.toThrow('后续线索计数事务未确认');
     await expect(completeTurnEventsAndWait(identity, 1000)).resolves.toBeUndefined();
     expect(statuses()).toEqual(['failed', 'success']);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(counters.旧线索).toBe(2);
+  });
+
+  it('原事务部分落库时先核对，成功后只补封存且不再扫描或扣减', async () => {
+    const { start, finish, write, counters, statuses, ops } = await startSettlementFixture();
+    const { captureTaskGuard } = await import('./era-task-context.js');
+    const recheck = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    write.mockImplementationOnce(async () => {
+      counters.旧线索 = 2;
+      const guard = captureTaskGuard() as (() => void) & { settlementEvidence: Record<string, unknown> };
+      guard.settlementEvidence.pending = { transactionId: 'original', recheck };
+      return false;
+    });
+    await start();
+    await finish();
+    await finish();
+    expect(statuses()).toEqual(['failed', 'failed']);
+    expect(ops.cleanupFollowupCluesForActiveParticipation).toHaveBeenCalledTimes(1);
+    await finish();
+    await finish();
+    expect(statuses()).toEqual(['failed', 'failed', 'success', 'success']);
+    expect(recheck).toHaveBeenCalledTimes(2);
+    expect(ops.cleanupFollowupCluesForActiveParticipation).toHaveBeenCalledTimes(2);
     expect(write).toHaveBeenCalledTimes(1);
     expect(counters.旧线索).toBe(2);
   });
