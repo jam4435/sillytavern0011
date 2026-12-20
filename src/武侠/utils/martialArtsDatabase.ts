@@ -23,7 +23,7 @@ export type MartialArtsRank = '粗浅' | '传家' | '上乘' | '镇派' | '绝�
 export type MasteryLevel = '初窥门径' | '略有小成' | '融会贯通' | '炉火纯青' | '出神入化';
 
 /** 功法类型 */
-export type MartialArtsType = '内功' | '外功' | '轻功' | '剑法' | '刀法' | '拳掌' | '指法' | '暗器' | '枪戟' | '棍锤';
+export type MartialArtsType = '内功' | '外功' | '轻功' | '剑法' | '刀法' | '拳掌' | '指法' | '暗器' | '枪戟' | '棍锤' | '鞭法';
 
 /** 战斗系数属性配置 */
 export interface CombatAttribute {

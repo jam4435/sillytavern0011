@@ -210,8 +210,17 @@ const App: React.FC = () => {
   );
   const historyResumeAttemptedRef = useRef(false);
   const chatRenameResumeAttemptedRef = useRef(false);
-  // journal 存在即代表恢复还需要处理（包括已超时或校验失败）；不能在不确定的分支继续发送。
-  const historyMutationPending = Boolean(historyCheckoutJournal) || chatRenamePending;
+  const currentChatIdForJournal = String(SillyTavern.getCurrentChatId?.() ?? '').trim();
+  const isUnrelatedStaleCheckoutJournal = Boolean(
+    historyCheckoutJournal &&
+      (historyCheckoutJournal.failure || isHistoryCheckoutJournalExpired(historyCheckoutJournal)) &&
+      currentChatIdForJournal &&
+      historyCheckoutJournal.sourceChatId !== currentChatIdForJournal &&
+      historyCheckoutJournal.targetLocator?.chatId !== currentChatIdForJournal,
+  );
+  // 进行中的恢复全局锁定；已失败或超时的旧恢复日志只锁定涉事聊天，避免跨聊天误锁其他无关存档。
+  const historyMutationPending =
+    (Boolean(historyCheckoutJournal) && !isUnrelatedStaleCheckoutJournal) || chatRenamePending;
   const historyRestoreMessage = historyCheckoutJournal?.failure
     ? `历史恢复失败：${historyCheckoutJournal.failure.message}`
     : historyCheckoutJournal
@@ -260,6 +269,7 @@ const App: React.FC = () => {
   const [displayedTurnSnapshot, setDisplayedTurnSnapshot] = useState<EditableTurnSnapshot | null>(null);
   const [mapDraftDestination, setMapDraftDestination] = useState<string | null>(null);
   const [assistantDisplayCommitKey, setAssistantDisplayCommitKey] = useState<string | null>(null);
+  const [streamingPreviewText, setStreamingPreviewText] = useState<string | null>(null);
   // 只在当前 iframe 内回顾本回合刚归档的亲历事件，不保存到 stat_data 或浏览器存储。
   const [recentlyCompletedEvents, setRecentlyCompletedEvents] = useState<{
     messageId: number;
@@ -349,6 +359,7 @@ const App: React.FC = () => {
     onVariableAiWriteTarget: markVariableApiWriteAsAi,
     onVariableTurnSettled: handleVariableTurnSettled,
     onAssistantDisplayCommit: handleAssistantDisplayCommit,
+    onStreamingPreview: setStreamingPreviewText,
   });
 
   const refreshRecentInputHistory = useCallback(() => {
@@ -419,15 +430,30 @@ const App: React.FC = () => {
     window.addEventListener(HISTORY_CHECKOUT_STATE_EVENT, syncCheckoutLock);
     window.addEventListener(HISTORY_CHECKOUT_COMMIT_EVENT, handleCheckoutCommit);
     window.addEventListener('storage', syncCheckoutLock);
-    const timer = window.setInterval(syncCheckoutLock, 1_000);
     syncCheckoutLock();
     return () => {
       window.removeEventListener(HISTORY_CHECKOUT_STATE_EVENT, syncCheckoutLock);
       window.removeEventListener(HISTORY_CHECKOUT_COMMIT_EVENT, handleCheckoutCommit);
       window.removeEventListener('storage', syncCheckoutLock);
-      window.clearInterval(timer);
     };
   }, [showError]);
+
+  useEffect(() => {
+    if (!historyCheckoutJournal) return;
+    const timer = window.setInterval(() => {
+      const next = readHistoryCheckoutJournal();
+      setHistoryCheckoutJournal(current =>
+        current?.transactionId === next?.transactionId &&
+        current?.stage === next?.stage &&
+        current?.lastTouchedAt === next?.lastTouchedAt &&
+        current?.failure?.message === next?.failure?.message &&
+        current?.failure?.details === next?.failure?.details
+          ? current
+          : next,
+      );
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [historyCheckoutJournal]);
 
   useEffect(() => {
     const syncRenameLock = () => setChatRenamePending(isChatRenamePending());
@@ -441,15 +467,19 @@ const App: React.FC = () => {
     window.addEventListener(CHAT_RENAME_STATE_EVENT, syncRenameLock);
     window.addEventListener(CHAT_RENAME_COMMIT_EVENT, handleRenameCommit);
     window.addEventListener('storage', syncRenameLock);
-    const timer = window.setInterval(syncRenameLock, 1_000);
     syncRenameLock();
     return () => {
       window.removeEventListener(CHAT_RENAME_STATE_EVENT, syncRenameLock);
       window.removeEventListener(CHAT_RENAME_COMMIT_EVENT, handleRenameCommit);
       window.removeEventListener('storage', syncRenameLock);
-      window.clearInterval(timer);
     };
   }, [setActivePanel]);
+
+  useEffect(() => {
+    if (!chatRenamePending) return;
+    const timer = window.setInterval(() => setChatRenamePending(isChatRenamePending()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [chatRenamePending]);
 
   useEffect(() => {
     const syncHistoryDraft = () => setHistoryInputDraft(readCurrentHistoryDraft());
@@ -939,7 +969,7 @@ const App: React.FC = () => {
             worldTimeText:
               latestGameData?.gameTime ||
               (latestGameData?.worldTime
-                ? `${latestGameData.worldTime.年}年${latestGameData.worldTime.月}月${latestGameData.worldTime.日}日 ${String(latestGameData.worldTime.时).padStart(2, '0')}:${String(latestGameData.worldTime.分).padStart(2, '0')}`
+                ? `${latestGameData.worldTime.year}年${latestGameData.worldTime.month}月${latestGameData.worldTime.day}日 ${String(latestGameData.worldTime.hour).padStart(2, '0')}:${String(latestGameData.worldTime.minute).padStart(2, '0')}`
                 : ''),
           });
         } catch (error) {
@@ -1091,6 +1121,22 @@ const App: React.FC = () => {
       refreshGameStateFromVariables();
     },
     [addMartialArtUpgradeCommand, refreshGameStateFromVariables, showError],
+  );
+
+  const handleCharacterBreakthrough = useCallback(
+    async (result: { success: boolean; newRealm?: string; newCultivation?: number; error?: string }) => {
+      if (result.success) {
+        try {
+          await syncPlayerAttributesFromVariables();
+        } catch (error) {
+          gameLogger.warn('[App] 境界突破后同步派生属性失败:', error);
+        }
+        refreshGameStateFromVariables();
+      } else if (result.error) {
+        showError(`突破失败：${result.error}`);
+      }
+    },
+    [refreshGameStateFromVariables, showError],
   );
 
   const handleMeridianUpgrade = useCallback(
@@ -1734,6 +1780,7 @@ const App: React.FC = () => {
             stats={gameState.stats}
             worldTime={gameState.worldTime}
             isBusy={isLoading || historyMutationPending || isMeridianUpgradePending}
+            onBreakthrough={handleCharacterBreakthrough}
             onUpgradeMeridian={handleMeridianUpgrade}
             onAvatarUpdated={() => setPlayerAvatarVersion(version => version + 1)}
           />
@@ -2160,8 +2207,8 @@ const App: React.FC = () => {
             <section className="game-content-wrapper">
               <div className="story-stage">
                 <GameContent
-                  maintext={processedMaintext}
-                  options={currentOptions}
+                  maintext={isLoading && streamingPreviewText ? streamingPreviewText : processedMaintext}
+                  options={isLoading && streamingPreviewText ? [] : currentOptions}
                   onSelectOption={handlePlayerSend}
                   optionsDisabled={isLoading || historyMutationPending}
                   settings={displaySettings}

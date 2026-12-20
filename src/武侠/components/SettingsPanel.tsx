@@ -656,6 +656,46 @@ const SettingsPanel: React.FC<SettingsPanelProps> = ({
     return () => window.removeEventListener('keydown', handleCharacterPickerKeyDown);
   }, [isCharacterPickerOpen]);
 
+  // 阶段 8：按需读取 ERA 只读诊断摘要（默认关闭，无常驻轮询）
+  const [eraDiagnosticSummaryText, setEraDiagnosticSummaryText] = useState<string | null>(null);
+
+  const handleReadEraDiagnosticSummary = useCallback(() => {
+    try {
+      const hostWin = (window.top || window) as Window & {
+        ERADiagnostics?: { summary?: (frontend?: Record<string, unknown>) => unknown };
+      };
+      const localWin = window as Window & {
+        ERADiagnostics?: { summary?: (frontend?: Record<string, unknown>) => unknown };
+      };
+      const summaryFn = hostWin?.ERADiagnostics?.summary ?? localWin?.ERADiagnostics?.summary;
+      if (typeof summaryFn !== 'function') {
+        setEraDiagnosticSummaryText('当前运行版本未提供 ERADiagnostics.summary() 只读汇总接口。');
+        return;
+      }
+      const chatId = String((typeof SillyTavern !== 'undefined' ? SillyTavern.getCurrentChatId?.() : '') ?? '').trim();
+      const snapshot = summaryFn(
+        chatId
+          ? {
+              chatId,
+              round: latestDebugRound
+                ? {
+                    main: { status: latestDebugRound.main.status },
+                    variable: { applyStatus: latestDebugRound.variable.applyStatus },
+                  }
+                : undefined,
+            }
+          : undefined,
+      );
+      setEraDiagnosticSummaryText(
+        snapshot === null || snapshot === undefined
+          ? '当前未绑定有效聊天或暂无可归属的诊断记录。'
+          : JSON.stringify(snapshot, null, 2),
+      );
+    } catch (error) {
+      setEraDiagnosticSummaryText(`读取诊断摘要失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }, [latestDebugRound]);
+
   // 自动推进相关状态
   const [autoAdvancePrompt, setAutoAdvancePrompt] = useState(DEFAULT_AUTO_ADVANCE_PROMPT);
   const [autoAdvanceCount, setAutoAdvanceCount] = useState(5);
@@ -4551,14 +4591,41 @@ const SettingsPanel: React.FC<SettingsPanelProps> = ({
               查看每次发送给 AI 的消息和 AI 回复的内容。ERA 宏默认按生成时的变量快照展开用于调试预览，
               原始提示词不被修改，展开视图不代表重新发送过提示词。
             </p>
-            <button
-              type="button"
-              className="settings-action-btn"
-              data-wuxia-automation="debug-era-macro-toggle"
-              onClick={() => setDebugMacroView(mode => mode === 'expanded' ? 'raw' : 'expanded')}
-            >
-              {debugMacroView === 'expanded' ? '显示宏原文' : '显示宏展开值'}
-            </button>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+              <button
+                type="button"
+                className="settings-action-btn"
+                data-wuxia-automation="debug-era-macro-toggle"
+                onClick={() => setDebugMacroView(mode => mode === 'expanded' ? 'raw' : 'expanded')}
+              >
+                {debugMacroView === 'expanded' ? '显示宏原文' : '显示宏展开值'}
+              </button>
+              <button
+                type="button"
+                className="settings-action-btn"
+                data-wuxia-automation="debug-era-summary-read"
+                onClick={handleReadEraDiagnosticSummary}
+              >
+                读取 ERA 诊断摘要
+              </button>
+              {eraDiagnosticSummaryText !== null && (
+                <button
+                  type="button"
+                  className="settings-action-btn"
+                  onClick={() => setEraDiagnosticSummaryText(null)}
+                >
+                  收起诊断摘要
+                </button>
+              )}
+            </div>
+            {eraDiagnosticSummaryText !== null && (
+              <pre
+                className="debug-log-content"
+                style={{ maxHeight: '200px', overflow: 'auto', marginBottom: '12px', fontSize: '12px' }}
+              >
+                {eraDiagnosticSummaryText}
+              </pre>
+            )}
 
             {/* 最新一轮调试记录 */}
             <div className="debug-logs-list">

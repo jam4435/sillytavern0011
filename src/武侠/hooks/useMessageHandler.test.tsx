@@ -244,7 +244,9 @@ describe('useMessageHandler extra-variable decision', () => {
     expect(options.showError).toHaveBeenCalledWith(expect.stringContaining('回合锁未确认'));
   });
 
-  it('send + inline 会显式标记 skipped，且不会触发额外变量链路', async () => {
+  const LONG_REPLY_TEXT = '曲三酒馆外细雨初歇，墨逸抬手轻叩青瓷茶盏，望向雨幕深处缓缓行来的江湖客。'.repeat(12);
+
+  it('send：即使旧配置传 inline，也会固定走 extra 且短正文不足 300 字时跳过额外变量更新', async () => {
     const options = createHookOptions(createSummarySettings('inline'));
     const { result } = renderHook(() => useMessageHandler(options));
 
@@ -252,17 +254,17 @@ describe('useMessageHandler extra-variable decision', () => {
       await result.current.handleSendMessage('测试发送');
     });
 
-    expect(options.onVariableTurnStart).toHaveBeenCalledWith('inline');
-    expect(prepareExtraVariableUpdateTurnMock).not.toHaveBeenCalled();
+    expect(options.onVariableTurnStart).toHaveBeenCalledWith('extra');
+    expect(prepareExtraVariableUpdateTurnMock).toHaveBeenCalledTimes(1);
     expect(executeExtraVariableUpdateMock).not.toHaveBeenCalled();
     expect(globals.generate).toHaveBeenCalledWith({ should_stream: true });
-    expect(options.onVariableExtraDeclaredBlocks).not.toHaveBeenCalled();
+    expect(options.onVariableExtraDeclaredBlocks).toHaveBeenCalledWith('', 2);
     expect(options.patchLatestDebugRound).toHaveBeenCalledWith({
       variable: expect.objectContaining({
         trigger: 'send',
-        modeSnapshot: 'inline',
+        modeSnapshot: 'extra',
         status: 'skipped',
-        skipReason: expect.stringContaining('inline'),
+        skipReason: expect.stringContaining('300'),
       }),
     });
     expect(globals.eventEmit).toHaveBeenCalledWith('wuxia:turn-lifecycle', {
@@ -538,72 +540,28 @@ describe('useMessageHandler extra-variable decision', () => {
     });
   });
 
-  it('自动推进 inline 模式会在落 assistant 楼层前重试非法变量块', async () => {
-    vi.useFakeTimers();
-    globals.generate = vi
-      .fn()
-      .mockResolvedValueOnce('正文\n<VariableEdit>{invalid json}</VariableEdit>')
-      .mockResolvedValue('正文\n<VariableEdit>{"user数据":{"修为":120}}</VariableEdit>');
-    const options = createHookOptions(createSummarySettings('inline'));
+  it('固定 extra 模式下短正文（不足 300 字）跳过额外变量模型且不触发 inline 变量纠错', async () => {
+    globals.generate = vi.fn(async () => '正文短句');
+    const options = createHookOptions(createSummarySettings('extra'));
     const { result } = renderHook(() => useMessageHandler(options));
 
     await act(async () => {
-      const turnPromise = result.current.handleAutoAdvanceTurn('自动化测试行动');
-      await vi.advanceTimersByTimeAsync(1000);
-      await turnPromise;
-    });
-
-    expect(globals.generate).toHaveBeenCalledTimes(2);
-    expect(globals.createChatMessages).toHaveBeenCalledTimes(2);
-    expect(messages.map(message => message.role)).toEqual(['user', 'assistant']);
-    expect(messages[1]?.message).toContain('"修为":120');
-  });
-
-  it('inline 时间回拨会只替换时间块，不重新生成正文且只落一个 assistant', async () => {
-    const badReply = '正文只生成一次\n<VariableEdit>{"世界信息":{"时间":{"分":10}}}</VariableEdit>';
-    const repairedReply =
-      '正文只生成一次\n<VariableThink>旧时间 + 5分钟 = 新时间</VariableThink>\n<VariableEdit>{"世界信息":{"时间":{"年":1200,"月":8,"日":15,"时":13,"分":0}}}</VariableEdit>';
-    globals.generate = vi.fn(async () => badReply);
-    validateOrRepairInlineWorldTimeReplyMock.mockResolvedValue({
-      replyText: repairedReply,
-      timeRepairAttempted: true,
-      blocksText: repairedReply.slice(repairedReply.indexOf('<VariableThink>')),
-    });
-    const options = createHookOptions(createSummarySettings('inline'));
-    const { result } = renderHook(() => useMessageHandler(options));
-
-    await act(async () => {
-      await result.current.handleSendMessage('测试时间纠错');
+      await result.current.handleSendMessage('短正文跳过测试');
     });
 
     expect(globals.generate).toHaveBeenCalledTimes(1);
-    expect(validateOrRepairInlineWorldTimeReplyMock).toHaveBeenCalledTimes(1);
-    expect(globals.createChatMessages).toHaveBeenCalledTimes(2);
-    expect(messages.map(message => message.role)).toEqual(['user', 'assistant']);
-    expect(messages[1]?.message).toBe(repairedReply);
-    expect(messages[1]?.message).not.toContain('"分":10}}');
-    expect(ensureTurnVariableBlocksCommittedMock).toHaveBeenCalledWith(
-      expect.objectContaining({ blocksText: repairedReply }),
-    );
-  });
-
-  it('inline 时间定向纠错耗尽时不创建 assistant 也不等待 ERA', async () => {
-    globals.generate = vi.fn(async () => '正文\n<VariableEdit>{"世界信息":{"时间":{"分":10}}}</VariableEdit>');
-    validateOrRepairInlineWorldTimeReplyMock.mockRejectedValue(new Error('世界时间定向纠错失败，已自动重试 2 次'));
-    const options = createHookOptions(createSummarySettings('inline'));
-    const { result } = renderHook(() => useMessageHandler(options));
-
-    await act(async () => {
-      await result.current.handleSendMessage('测试纠错耗尽');
+    expect(validateOrRepairInlineWorldTimeReplyMock).not.toHaveBeenCalled();
+    expect(executeExtraVariableUpdateMock).not.toHaveBeenCalled();
+    expect(options.patchLatestDebugRound).toHaveBeenCalledWith({
+      variable: expect.objectContaining({
+        status: 'skipped',
+        skipReason: expect.stringContaining('300'),
+      }),
     });
-
-    expect(messages.map(message => message.role)).toEqual(['user']);
-    expect(observeEraWriteDoneMock).not.toHaveBeenCalled();
-    expect(ensureTurnVariableBlocksCommittedMock).not.toHaveBeenCalled();
-    expect(options.showError).toHaveBeenCalledWith(expect.stringContaining('世界时间定向纠错失败'));
   });
 
-  it('自动推进 extra 模式会启用额外变量模型失败重试', async () => {
+  it('自动推进 extra 模式在正文达到 300 字时会启用额外变量模型失败重试', async () => {
+    globals.generate = vi.fn(async () => LONG_REPLY_TEXT);
     prepareExtraVariableUpdateTurnMock.mockResolvedValue({ release: vi.fn() });
     executeExtraVariableUpdateMock.mockResolvedValue({
       appended: false,
@@ -623,6 +581,7 @@ describe('useMessageHandler extra-variable decision', () => {
   });
 
   it('自动推进 extra 模式在额外变量重试耗尽后明确失败', async () => {
+    globals.generate = vi.fn(async () => LONG_REPLY_TEXT);
     prepareExtraVariableUpdateTurnMock.mockResolvedValue({ release: vi.fn() });
     executeExtraVariableUpdateMock.mockRejectedValue(new Error('额外变量模型失败（已自动重试 2 次）'));
     const options = createHookOptions(createSummarySettings('extra'));
@@ -638,6 +597,7 @@ describe('useMessageHandler extra-variable decision', () => {
   });
 
   it('send + extra 会先记录决策，再执行 prepare 和额外变量更新', async () => {
+    globals.generate = vi.fn(async () => LONG_REPLY_TEXT);
     const order: string[] = [];
     const options = createHookOptions(createSummarySettings('extra'));
     options.beginDebugRound.mockImplementation(() => {
@@ -655,7 +615,7 @@ describe('useMessageHandler extra-variable decision', () => {
       prompt: '额外提示词',
       rawResponse: '<VariableEdit>{"user数据":{"修为":120}}</VariableEdit>',
       appendedBlocks: '<VariableEdit>\n{\n  "user数据": {\n    "修为": 120\n  }\n}\n</VariableEdit>',
-      finalMessageText: '正文回复\n\n<VariableEdit>{"user数据":{"修为":120}}</VariableEdit>',
+      finalMessageText: `${LONG_REPLY_TEXT}\n\n<VariableEdit>{"user数据":{"修为":120}}</VariableEdit>`,
       appendReadbackText: '写入后回读',
       appendVerification: '写入后通过',
       syncReadbackText: '同步后回读',
@@ -699,6 +659,7 @@ describe('useMessageHandler extra-variable decision', () => {
   });
 
   it('send + extra 合法返回 0 个动作时仍登记空的额外变量模型声明', async () => {
+    globals.generate = vi.fn(async () => LONG_REPLY_TEXT);
     const options = createHookOptions(createSummarySettings('extra'));
     executeExtraVariableUpdateMock.mockResolvedValue({
       appended: false,
@@ -718,6 +679,7 @@ describe('useMessageHandler extra-variable decision', () => {
   });
 
   it('send + extra 失败时不会上报额外变量声明块', async () => {
+    globals.generate = vi.fn(async () => LONG_REPLY_TEXT);
     const options = createHookOptions(createSummarySettings('extra'));
     prepareExtraVariableUpdateTurnMock.mockResolvedValue({ release: vi.fn() });
     executeExtraVariableUpdateMock.mockRejectedValue(new Error('extra failed'));
@@ -734,7 +696,7 @@ describe('useMessageHandler extra-variable decision', () => {
 
   it('regenerate 在旧 swipe 回滚后启动 tracker，随后登记 AI 声明，并在事件结算后 settled', async () => {
     const order: string[] = [];
-    const options = createHookOptions(createSummarySettings('inline'));
+    const options = createHookOptions(createSummarySettings('extra'));
     options.onVariableTurnStart.mockImplementation(() => {
       order.push('tracker-start');
     });
@@ -755,7 +717,7 @@ describe('useMessageHandler extra-variable decision', () => {
 
       order.push('rollback-complete');
       callbacks.onVariableBaselineReady?.(9);
-      expect(options.onVariableTurnStart).toHaveBeenCalledWith('inline');
+      expect(options.onVariableTurnStart).toHaveBeenCalledWith('extra');
       order.push('frontend-derived-sync');
 
       order.push('generated-reply-ready');
@@ -815,7 +777,7 @@ describe('useMessageHandler extra-variable decision', () => {
       combinedPrompt: '最终提示词',
       rawReply: '重生成正文',
     });
-    const options = createHookOptions(createSummarySettings('inline'));
+    const options = createHookOptions(createSummarySettings('extra'));
     const { result } = renderHook(() => useMessageHandler(options));
 
     let pending!: Promise<boolean | void>;
@@ -831,7 +793,7 @@ describe('useMessageHandler extra-variable decision', () => {
     subscription.stop();
   });
 
-  it('regenerate + inline 会显式标记 skipped，且不会触发额外变量链路', async () => {
+  it('regenerate：短正文（不足 300 字）会显式标记 skipped，且不会触发额外变量更新', async () => {
     const options = createHookOptions(createSummarySettings('inline'));
     regenerateLastAssistantSwipeMock.mockResolvedValue({
       maintext: '重新生成正文',
@@ -850,22 +812,22 @@ describe('useMessageHandler extra-variable decision', () => {
       await result.current.handleRegenerateLastAssistant();
     });
 
-    expect(prepareExtraVariableUpdateTurnMock).not.toHaveBeenCalled();
+    expect(prepareExtraVariableUpdateTurnMock).toHaveBeenCalledTimes(1);
     expect(executeExtraVariableUpdateMock).not.toHaveBeenCalled();
-    expect(options.onVariableExtraDeclaredBlocks).not.toHaveBeenCalled();
+    expect(options.onVariableExtraDeclaredBlocks).toHaveBeenCalledWith('', 9);
     expect(options.onAssistantDisplayCommit).toHaveBeenCalledWith(9, 1);
     expect(options.patchLatestDebugRound).toHaveBeenCalledWith({
       variable: expect.objectContaining({
         trigger: 'regenerate',
-        modeSnapshot: 'inline',
+        modeSnapshot: 'extra',
         status: 'skipped',
-        skipReason: expect.stringContaining('inline'),
+        skipReason: expect.stringContaining('300'),
       }),
     });
     expect(globals.eventEmit).not.toHaveBeenCalledWith('wuxia:sync-latest-message-shell', expect.anything());
   });
 
-  it('regenerate + extra 会先记录决策，再执行 prepare 和额外变量更新', async () => {
+  it('regenerate + extra 在正文达到 300 字时会先记录决策，再执行 prepare 和额外变量更新', async () => {
     const order: string[] = [];
     const options = createHookOptions(createSummarySettings('extra'));
     options.beginDebugRound.mockImplementation(() => {
@@ -878,14 +840,14 @@ describe('useMessageHandler extra-variable decision', () => {
       return { release: vi.fn() };
     });
     regenerateLastAssistantSwipeMock.mockResolvedValue({
-      maintext: '重新生成正文',
+      maintext: LONG_REPLY_TEXT,
       options: ['选项'],
       gameData: null,
       assistantMessageId: 12,
       assistantSwipeId: 2,
       userInput: '上一条用户输入',
       combinedPrompt: '组合提示词',
-      rawReply: '重新生成正文',
+      rawReply: LONG_REPLY_TEXT,
     });
     executeExtraVariableUpdateMock.mockResolvedValue({
       appended: true,

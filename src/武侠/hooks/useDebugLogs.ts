@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 const DEBUG_ROUND_STORAGE_KEY = 'wuxia_latest_debug_round';
 
@@ -304,6 +304,50 @@ export function useDebugLogs() {
     return () => window.removeEventListener('storage', handleStorage);
   }, []);
 
+  const pendingPersistRoundRef = useRef<LatestDebugRound | null | undefined>(undefined);
+  const persistTimerRef = useRef<number | null>(null);
+
+  const schedulePersistLatestDebugRound = useCallback((round: LatestDebugRound | null, immediate = false) => {
+    pendingPersistRoundRef.current = round;
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    if (immediate) {
+      const toSave = pendingPersistRoundRef.current;
+      pendingPersistRoundRef.current = undefined;
+      saveLatestDebugRound(toSave ?? null);
+      return;
+    }
+    persistTimerRef.current = window.setTimeout(() => {
+      persistTimerRef.current = null;
+      if (pendingPersistRoundRef.current !== undefined) {
+        const toSave = pendingPersistRoundRef.current;
+        pendingPersistRoundRef.current = undefined;
+        saveLatestDebugRound(toSave);
+      }
+    }, 120);
+  }, []);
+
+  useEffect(() => {
+    const flushPending = () => {
+      if (persistTimerRef.current !== null) {
+        window.clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+      if (pendingPersistRoundRef.current !== undefined) {
+        const toSave = pendingPersistRoundRef.current;
+        pendingPersistRoundRef.current = undefined;
+        saveLatestDebugRound(toSave);
+      }
+    };
+    window.addEventListener('pagehide', flushPending);
+    return () => {
+      window.removeEventListener('pagehide', flushPending);
+      flushPending();
+    };
+  }, []);
+
   const beginDebugRound = useCallback((userInput: string): string => {
     const now = Date.now();
     const round: LatestDebugRound = {
@@ -324,16 +368,18 @@ export function useDebugLogs() {
       },
     };
     setLatestDebugRound(round);
-    saveLatestDebugRound(round);
+    schedulePersistLatestDebugRound(round, true);
     return round.id;
-  }, []);
+  }, [schedulePersistLatestDebugRound]);
 
   const patchLatestDebugRound = useCallback((patch: LatestDebugRoundPatch) => {
     setLatestDebugRound(previous => {
       if (!previous) {
         return previous;
       }
-      const stored = readLatestDebugRoundSnapshot();
+      const stored = pendingPersistRoundRef.current !== undefined
+        ? pendingPersistRoundRef.current
+        : readLatestDebugRoundSnapshot();
       if (stored && stored.id !== previous.id && stored.updatedAt >= previous.updatedAt) {
         return stored;
       }
@@ -350,15 +396,15 @@ export function useDebugLogs() {
           ...patch.variable,
         },
       };
-      saveLatestDebugRound(next);
+      schedulePersistLatestDebugRound(next);
       return next;
     });
-  }, []);
+  }, [schedulePersistLatestDebugRound]);
 
   const clearDebugLogs = useCallback(() => {
     setLatestDebugRound(null);
-    saveLatestDebugRound(null);
-  }, []);
+    schedulePersistLatestDebugRound(null, true);
+  }, [schedulePersistLatestDebugRound]);
 
   return {
     latestDebugRound,

@@ -33,6 +33,7 @@ import { completeTurnEventsAndWait } from '../../shared/turnEventSettlement';
 import { WUXIA_INPUT_HISTORY_DATA_KEY } from '../utils/inputHistory';
 import { maybeArchiveConversationSummaries } from '../utils/narrativeMemoryManager';
 import { maybeArchiveWorldHistory } from '../utils/worldHistoryMemoryManager';
+import { startStreamingPreviewSubscription } from '../utils/streamingPreview';
 import type { LatestDebugRoundPatch } from './useDebugLogs';
 
 type ChatRole = 'system' | 'assistant' | 'user';
@@ -81,6 +82,7 @@ interface UseMessageHandlerOptions {
   onVariableAiWriteTarget?: (assistantMessageId: number) => void;
   onVariableTurnSettled?: (assistantMessageId?: number) => void;
   onAssistantDisplayCommit?: (assistantMessageId: number, assistantSwipeId: number) => void;
+  onStreamingPreview?: (previewText: string | null) => void;
 }
 
 const OPTION_BLOCK_REGEX = /\s*<option>\s*[\s\S]*?<\/option>\s*/gi;
@@ -367,6 +369,7 @@ export function useMessageHandler({
   onVariableAiWriteTarget,
   onVariableTurnSettled,
   onAssistantDisplayCommit,
+  onStreamingPreview,
 }: UseMessageHandlerOptions) {
   const turnInFlightRef = useRef(false);
   const refreshAssistantStateFromFinalText = useCallback(
@@ -674,6 +677,12 @@ export function useMessageHandler({
             },
           });
         });
+        const streamingPreview = onStreamingPreview
+          ? startStreamingPreviewSubscription({
+              onPreview: onStreamingPreview,
+              isStillValid: () => isTurnChatStillActive(turnChatId),
+            })
+          : null;
         let result: string | GenerateToolCallResult;
         try {
           const requestMainModel = async () => {
@@ -734,6 +743,7 @@ export function useMessageHandler({
               })
             : await requestMainModel();
         } finally {
+          streamingPreview?.stop();
           combinedPromptCapture?.stop();
         }
         const rawResultText = typeof result === 'string' ? result : result.content;

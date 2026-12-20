@@ -25,6 +25,54 @@ import type {
 } from '../types';
 import sectsJson from '../data/sects.json';
 import { gameLogger } from './logger';
+import { getMartialArtData } from './martialArtsDatabase';
+import { parseRealm } from './realmSystem';
+import { checkMartialArtTraitRestriction } from './traitsDatabase';
+
+export const FACTION_MASTERY_ORDER = ['初窥门径', '略有小成', '融会贯通', '炉火纯青', '出神入化'] as const;
+
+export type KnownMartialArtEntry = { mastery?: string; 掌握程度?: string } | string | null | undefined;
+
+export function getKnownMartialArtMastery(
+  knownMartialArts: Record<string, KnownMartialArtEntry> | undefined,
+  artName: string,
+): string | undefined {
+  const entry = knownMartialArts?.[artName];
+  if (!entry) return undefined;
+  if (typeof entry === 'string') return entry.trim() || undefined;
+  const raw = entry.mastery ?? entry.掌握程度;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
+
+export function isPrerequisiteMasteryMet(
+  knownMartialArts: Record<string, KnownMartialArtEntry> | undefined,
+  artName: string,
+  minMastery?: string,
+): boolean {
+  const currentMastery = getKnownMartialArtMastery(knownMartialArts, artName);
+  if (!currentMastery) return false;
+  if (!minMastery || !minMastery.trim()) return true;
+  const currentRank = FACTION_MASTERY_ORDER.findIndex(level => currentMastery.startsWith(level));
+  const requiredRank = FACTION_MASTERY_ORDER.findIndex(level => minMastery.trim().startsWith(level));
+  if (requiredRank === -1) return true;
+  if (currentRank === -1) return false;
+  return currentRank >= requiredRank;
+}
+
+export function isRealmRequirementMet(userRealm: string, minRealm?: string): boolean {
+  const target = typeof minRealm === 'string' ? minRealm.trim() : '';
+  if (!target || target === '无' || target === '不限' || target === '不入流') return true;
+  const currentParsed = parseRealm(userRealm || '不入流');
+  const requiredParsed = parseRealm(target);
+  if (!requiredParsed) return true;
+  if (!currentParsed) return false;
+  if (currentParsed.majorIndex !== requiredParsed.majorIndex) {
+    return currentParsed.majorIndex > requiredParsed.majorIndex;
+  }
+  // 仅写大境界（如“二流”）时，达到二流初期即满足
+  if (target === requiredParsed.major) return true;
+  return currentParsed.minorIndex >= requiredParsed.minorIndex;
+}
 
 declare function getVariables(filter?: { type: 'chat' | 'character' | 'global' }): Promise<Record<string, unknown>>;
 
@@ -87,18 +135,19 @@ export function quoteMartialArtLearn(options: {
   node: SectMartialNode;
   userCultivation: number;
   userContribution: number;
-  knownMartialArts: Record<string, { 掌握程度?: string }>;
+  knownMartialArts: Record<string, KnownMartialArtEntry>;
   initialAttributes: InitialAttributes;
   userRealm: string;
+  userTraits?: Record<string, unknown> | string[];
 }): MartialArtLearnQuote {
-  const { sectName, node, userCultivation, userContribution, knownMartialArts, initialAttributes } = options;
+  const { sectName, node, userCultivation, userContribution, knownMartialArts, initialAttributes, userRealm, userTraits } = options;
 
   const costConfig = FACTION_LEARN_TIER_COST[node.传承层级] || { cultivation: 150, contribution: 50 };
   const cultivationCost = costConfig.cultivation;
   const contributionCost = costConfig.contribution;
 
   // 1. 是否已掌握
-  const isLearned = Boolean(knownMartialArts[node.功法]);
+  const isLearned = Boolean(getKnownMartialArtMastery(knownMartialArts, node.功法) || knownMartialArts[node.功法]);
   if (isLearned) {
     return {
       sectName,
@@ -116,20 +165,29 @@ export function quoteMartialArtLearn(options: {
     };
   }
 
-  // 2. 前置功法检验
+  // 2. 前置功法检验（兼容英文 mastery 与中文 掌握程度，并按五阶熟练度阶梯比对）
   const missingPrerequisites: string[] = [];
   if (Array.isArray(node.前置节点)) {
     for (const pre of node.前置节点) {
       const preArtName = pre.节点ID.split('::')[1] || pre.节点ID;
-      const userMastery = knownMartialArts[preArtName]?.掌握程度;
-      if (!userMastery) {
-        missingPrerequisites.push(`需掌握《${preArtName}》(${pre.最低掌握程度})`);
+      if (!isPrerequisiteMasteryMet(knownMartialArts, preArtName, pre.最低掌握程度)) {
+        const currentMastery = getKnownMartialArtMastery(knownMartialArts, preArtName);
+        missingPrerequisites.push(
+          currentMastery
+            ? `《${preArtName}》需达${pre.最低掌握程度}（当前${currentMastery}）`
+            : `需掌握《${preArtName}》（${pre.最低掌握程度}）`,
+        );
       }
     }
   }
 
-  // 3. 属性门槛检验
+  // 3. 境界、属性门槛与禁修天赋检验
   const missingAttributes: string[] = [];
+  const minRealm = node.学习限制?.最低境界;
+  const realmMet = isRealmRequirementMet(userRealm, minRealm);
+  if (!realmMet && minRealm) {
+    missingAttributes.push(`境界需达到${minRealm}（当前${userRealm || '不入流'}）`);
+  }
   if (node.学习限制?.属性门槛) {
     for (const [attr, reqValue] of Object.entries(node.学习限制.属性门槛)) {
       if (typeof reqValue === 'number') {
@@ -140,20 +198,36 @@ export function quoteMartialArtLearn(options: {
       }
     }
   }
+  let traitRestrictionReason: string | undefined;
+  if (userTraits) {
+    const dbArt = getMartialArtData(node.功法);
+    const restriction = dbArt?.类型 ? checkMartialArtTraitRestriction(dbArt.类型, userTraits) : null;
+    if (restriction) {
+      traitRestrictionReason = restriction;
+    }
+  }
 
   // 4. 资源充足性校验
   let reason: string | undefined = undefined;
-  if (missingPrerequisites.length > 0) {
+  if (traitRestrictionReason) {
+    reason = traitRestrictionReason;
+  } else if (missingPrerequisites.length > 0) {
     reason = `前置未达标：${missingPrerequisites.join('，')}`;
   } else if (missingAttributes.length > 0) {
-    reason = `属性未达标：${missingAttributes.join('，')}`;
+    reason = `条件未达标：${missingAttributes.join('，')}`;
   } else if (userContribution < contributionCost) {
     reason = `贡献不足（需${contributionCost}点，当前${userContribution}点）`;
   } else if (userCultivation < cultivationCost) {
     reason = `修为不足（需${cultivationCost}点，当前${userCultivation}点）`;
   }
 
-  const canLearn = !isLearned && missingPrerequisites.length === 0 && missingAttributes.length === 0 && userContribution >= contributionCost && userCultivation >= cultivationCost;
+  const canLearn =
+    !isLearned &&
+    !traitRestrictionReason &&
+    missingPrerequisites.length === 0 &&
+    missingAttributes.length === 0 &&
+    userContribution >= contributionCost &&
+    userCultivation >= cultivationCost;
 
   return {
     sectName,
@@ -342,16 +416,26 @@ export async function claimFactionTaskReward(
     });
   }
 
-  // 插入物品到包裹
+  // 插入或叠加物品到包裹（已有同名物品时累加数量，避免 insert 冲突或丢失）
   const earnedItemNames: string[] = [];
   if (reward.获得物品 && typeof reward.获得物品 === 'object') {
+    const existingBag = (userData.包裹 && typeof userData.包裹 === 'object' ? userData.包裹 : {}) as Record<string, any>;
     const itemsToInsert: Record<string, InventoryItemVariableData> = {};
+    const itemsToUpdate: Record<string, { 数量: number }> = {};
     for (const [itemName, itemData] of Object.entries(reward.获得物品)) {
       if (itemData && typeof itemData === 'object') {
-        itemsToInsert[itemName] = {
-          ...itemData,
-          类型: itemData.类型 || '杂物',
-        };
+        const addQty = Number.isFinite(Number(itemData.数量)) && Number(itemData.数量) > 0 ? Math.floor(Number(itemData.数量)) : 1;
+        const existingItem = existingBag[itemName];
+        if (existingItem && typeof existingItem === 'object') {
+          const prevQty = Number.isFinite(Number(existingItem.数量)) && Number(existingItem.数量) > 0 ? Math.floor(Number(existingItem.数量)) : 1;
+          itemsToUpdate[itemName] = { 数量: prevQty + addQty };
+        } else {
+          itemsToInsert[itemName] = {
+            ...itemData,
+            类型: itemData.类型 || '杂物',
+            数量: addQty,
+          };
+        }
         earnedItemNames.push(itemName);
       }
     }
@@ -361,6 +445,16 @@ export async function claimFactionTaskReward(
         payload: {
           user数据: {
             包裹: itemsToInsert,
+          },
+        },
+      });
+    }
+    if (Object.keys(itemsToUpdate).length > 0) {
+      operations.push({
+        type: 'update',
+        payload: {
+          user数据: {
+            包裹: itemsToUpdate,
           },
         },
       });
@@ -422,7 +516,7 @@ export function getFactionCandidateLocations(sect: SectStaticData): string[] {
     星宿派: ['西域/星宿海/星宿宫', '西域/星宿海/荒谷'],
     '藏传密宗·金轮一脉': ['蒙古/和林/和林城', '蒙古/克烈部/土山', '蒙古/克烈部/铁木真营地'],
     '吐蕃密宗·大轮寺一脉': ['吐蕃/拉萨/大轮寺'],
-    丐帮: ['大宋/洞庭湖/君山', '大宋/临安府/牛家村', '大宋/临安府/临安酒楼', '大宋/嘉兴府/南湖'],
+    丐帮: ['大宋/洞庭湖/君山', '大宋/临安府/牛家村', '大宋/临安府/临安城', '大宋/嘉兴府/南湖'],
     铁掌帮: ['大宋/潭州/铁掌山', '大宋/常德府/沅江岸边', '大宋/常德府/沅江附近山区'],
     桃花岛: ['海外/桃花岛/桃花岛腹地', '海外/桃花岛/试剑峰', '海外/桃花岛/桃花岛海岸'],
     大理段氏: ['大理/大理城/镇南王府', '大理/大理城/大理皇宫', '大理/大理城/大理城'],
@@ -461,27 +555,8 @@ export function buildJoinFactionUserMessage(
 - 交互动作：投身${sect.体系类型}
 - 目标势力：${sect.门派名称}
 - 接引长辈：${teacher}
-- 剧情要求：请结合双方性格与过往，生成${sect.门派名称}驻地内接引长辈出题考校、见其资质非凡欣然收录、赐予入门功法《${starterArt}》的生动正文。
-- 变量写入：正文完成后，必须在回复最末尾附带以下标准变量插入块：
-<VariableInsert>
-{
-  "user数据": {
-    "身份": { "${sect.门派名称}": "入门弟子" },
-    "势力": {
-      "${sect.门派名称}": {
-        "体系类型": "${sect.体系类型}",
-        "身份": "入门弟子",
-        "师承": "${teacher}",
-        "贡献": 0,
-        "状态": "在籍"
-      }
-    },
-    "功法": {
-      "${starterArt}": { "掌握程度": "初窥门径" }
-    }
-  }
-}
-</VariableInsert>`;
+- 剧情要求：请结合双方性格与过往，生成${sect.门派名称}驻地内接引长辈出题考校的生动正文；若考校通过，明确写明其收${applicantName}为「入门弟子」、归属${teacher}门下并传授入门功法《${starterArt}》（初窥门径）。
+- 协议说明：正文模型只输出剧情正文，无需输出任何 <Variable*> 标签；拜师结果、身份与入门功法将由后续变量模型根据正文实际结果提取更新。`;
 }
 
 /**
@@ -501,29 +576,9 @@ export function buildRequestTaskUserMessage(
 [系统指令：生成门派差事]
 - 当前势力：${sect.门派名称}
 - 玩家境界：${realm}
-- 候选地点白名单：${JSON.stringify(candidateLocations)}
-- 剧情要求：
-  1. 由${sect.门派名称}长辈（如${teacher}或知客值守）交代一段切合时宜的差事或历练任务；
-  2. 必须在回复末尾附带以下标准的 VariableInsert 块（任务地点必须在候选白名单内）：
-<VariableInsert>
-{
-  "任务": {
-    "${sect.门派名称}门下历练巡防": {
-      "所属势力": "${sect.门派名称}",
-      "任务详情": "奉师门之命巡察周边要道，缉拿侵扰山民之恶徒匪类，扬我门威。",
-      "任务地点": "${randomLoc}",
-      "任务执行情况": "未到达地点",
-      "任务奖励": {
-        "贡献增量": 30,
-        "修为增量": 50,
-        "获得物品": {
-          "铜钱": { "类型": "杂物", "品阶": "凡品", "物品描述": "流通铜钱。", "数量": 200 }
-        }
-      }
-    }
-  }
-}
-</VariableInsert>`;
+- 候选地点白名单（务必从中选定）：${candidateLocations.join('、')}（推荐：${randomLoc}）
+- 剧情要求：由${sect.门派名称}长辈（如${teacher}或知客值守）交代一段切合时宜的差事或历练任务，并在正文中明确写清差事名称、具体目标地点（须落于白名单内）与约定报酬（贡献约 30 点、修为约 50 点及少量路费杂物）。
+- 协议说明：正文模型只输出剧情正文，无需输出任何 <Variable*> 标签；任务条目由后续变量模型根据正文提取录入。`;
 }
 
 /**
@@ -540,7 +595,7 @@ export function buildLearnMartialArtUserMessage(
 [系统动作：向师请教]
 - 传功恩师：${teacherName}
 - 研习功法：${artName}（层级：${tier}）
-- 剧情要求：请结合师徒双方性格与功法特点，生成${teacherName}亲自考校招式基础、喂招拆解口诀玄奥并指引运气行功的精彩教学正文。`;
+- 剧情要求：请结合师徒双方性格与功法特点，生成${teacherName}亲自考校招式基础、喂招拆解口诀玄奥并指引运气行功的精彩教学正文（修为、贡献扣减与功法录入已由前端事务完成，正文无需重复要求变量扣费）。`;
 }
 
 /**
@@ -561,20 +616,8 @@ export function buildFactionPromotionUserMessage(
 - 当前身份：${currentIdentity}
 - 晋升目标：${targetIdentity}
 - 考核长辈：${teacher}
-- 剧情要求：由${teacher}等师门尊长验看其近日功绩修为，赞许嘉勉，当众正式授予更高门派名分。
-- 变量修改：正文末尾附带以下变量变更块：
-<VariableEdit>
-{
-  "user数据": {
-    "身份": { "${sect.门派名称}": "${targetIdentity}" },
-    "势力": {
-      "${sect.门派名称}": {
-        "身份": "${targetIdentity}"
-      }
-    }
-  }
-}
-</VariableEdit>`;
+- 剧情要求：由${teacher}等师门尊长验看其近日功绩修为，若准予晋升，请在正文中明确宣读正式授予「${targetIdentity}」名分。
+- 协议说明：正文模型只输出剧情正文，无需输出任何 <Variable*> 标签；晋升后的门派身份由后续变量模型根据正文提取更新。`;
 }
 
 /**
@@ -590,20 +633,6 @@ export function buildFactionBetrayUserMessage(
 [系统指令：破门叛离]
 - 脱离势力：${sect.门派名称}
 - 原有身份：${currentIdentity}
-- 剧情要求：请生成${applicantName}向师门断席绝交、归还信物佩印、或遭同门长辈厉声斥责震怒的戏剧冲突正文。
-- 变量修改：正文末尾附带以下变量变更块：
-<VariableEdit>
-{
-  "user数据": {
-    "身份": { "${sect.门派名称}": "弃徒" },
-    "势力": {
-      "${sect.门派名称}": {
-        "身份": "弃徒",
-        "贡献": 0,
-        "状态": "叛门"
-      }
-    }
-  }
-}
-</VariableEdit>`;
+- 剧情要求：请生成${applicantName}向师门断席绝交、归还信物佩印、或遭同门长辈厉声斥责震怒的戏剧冲突正文，明确写明其被革除门籍、贬为「弃徒」且门派贡献尽数清零。
+- 协议说明：正文模型只输出剧情正文，无需输出任何 <Variable*> 标签；叛门状态、弃徒身份与师门关系变化由后续变量模型根据正文提取更新。`;
 }

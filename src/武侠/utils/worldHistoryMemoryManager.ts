@@ -497,8 +497,9 @@ export async function maybeArchiveWorldHistory({
     let archivedChapterCount = 0;
     let lastChapterKey: string | undefined;
 
-    // 首次超过高水位时启动归档；之后逐批重读并确认写入，直到未归档事件降至低水位。
-    while (true) {
+    // 首次超过高水位时启动归档；之后逐批重读并确认写入，单回合最多连续归档 3 批以避免长时间卡顿。
+    const MAX_ARCHIVE_BATCHES_PER_TURN = 3;
+    while (archivedChapterCount < MAX_ARCHIVE_BATCHES_PER_TURN) {
       const { statData, memory } = readCurrentState();
       const worldEvents = isRecord(statData.世界事件) ? statData.世界事件 : {};
       const archivedNames = getArchivedEventNames(memory);

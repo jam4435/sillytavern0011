@@ -36,6 +36,7 @@ import {
 } from './frontendVariableKeys';
 import { dataLogger } from './logger';
 import { deriveMeridianModifiers } from './meridianSystem';
+import { getTraitModifierSources } from './traitsDatabase';
 const POWER_ZONE_TYPES: MartialArtsType[] = [
   '内功',
   '外功',
@@ -47,6 +48,7 @@ const POWER_ZONE_TYPES: MartialArtsType[] = [
   '暗器',
   '枪戟',
   '棍锤',
+  '鞭法',
 ];
 
 const DEFAULT_INITIAL_ATTRIBUTES: InitialAttributes = {
@@ -71,6 +73,7 @@ type PlayerProfile = {
   包裹?: Record<string, unknown>;
   装备栏?: Record<string, unknown>;
   状态效果?: Record<string, unknown>;
+  天赋?: Record<string, unknown> | string[];
 };
 
 type NpcProfile = {
@@ -181,6 +184,10 @@ function collectPlayerAttributeModifiers(
 
   if (Object.values(meridianModifiers).some(value => value !== 0)) {
     sources.push({ id: '奇经八脉', kind: '经脉', modifiers: meridianModifiers });
+  }
+
+  for (const traitSource of getTraitModifierSources(userData.天赋)) {
+    sources.push(traitSource);
   }
 
   for (const [slot, itemName] of Object.entries(equipmentSlots)) {

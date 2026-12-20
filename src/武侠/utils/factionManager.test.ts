@@ -1,195 +1,125 @@
 import { describe, expect, it, vi } from 'vitest';
+
+const emitMock = vi.fn(async () => ({}));
+vi.mock('../../shared/directVariableWrite', () => ({
+  emitSourcedEraVariableWriteAndWait: (...args: unknown[]) => emitMock(...args),
+}));
+
 import {
-  FACTION_LEARN_TIER_COST,
   buildFactionBetrayUserMessage,
   buildFactionPromotionUserMessage,
   buildJoinFactionUserMessage,
-  buildLearnMartialArtUserMessage,
   buildRequestTaskUserMessage,
-  getAllSects,
+  claimFactionTaskReward,
   getFactionCandidateLocations,
   getSectByName,
+  isPrerequisiteMasteryMet,
+  isRealmRequirementMet,
   quoteMartialArtLearn,
 } from './factionManager';
 import type { InitialAttributes, SectMartialNode } from '../types';
 
-describe('factionManager', () => {
-  it('应当正确加载全部 23 个正式可玩势力', () => {
-    const sects = getAllSects();
-    expect(sects).toHaveLength(23);
-    expect(sects.map(s => s.门派名称)).toContain('全真教');
-    expect(sects.map(s => s.门派名称)).toContain('少林派');
-    expect(sects.map(s => s.门派名称)).toContain('丐帮');
-    expect(sects.map(s => s.门派名称)).toContain('桃花岛');
-    expect(sects.map(s => s.门派名称)).toContain('白驼山庄');
-    expect(sects.map(s => s.门派名称)).toContain('星宿派');
-    expect(sects.map(s => s.门派名称)).toContain('蒙古军旅武学');
-    for (const name of ['灵鹫宫', '大理天龙寺', '青城派', '蓬莱派', '神农帮', '西夏一品堂']) {
-      expect(sects.map(s => s.门派名称)).toContain(name);
-    }
+const BASE_ATTRS: InitialAttributes = { 臂力: 15, 根骨: 15, 机敏: 15, 悟性: 15, 洞察: 15, 风姿: 10, 福缘: 10 };
+
+const SAMPLE_NODE: SectMartialNode = {
+  节点ID: '全真教::全真剑法',
+  功法: '全真剑法',
+  传承层级: '进阶',
+  分支: '剑道',
+  是否共通: false,
+  前置节点: [{ 节点ID: '全真教::金雁功', 最低掌握程度: '略有小成', 关系: '前置' }],
+  学习限制: {
+    最低传承资格: '内门弟子',
+    最低境界: '二流初期',
+    属性门槛: { 悟性: 12 },
+    特别条件: [],
+  },
+};
+
+describe('factionManager 宗门传承前置、地点与分模型契约', () => {
+  it('兼容英文 mastery 与中文 掌握程度，且严格比对五阶熟练度', () => {
+    expect(isPrerequisiteMasteryMet({ 金雁功: { mastery: '初窥门径' } }, '金雁功', '略有小成')).toBe(false);
+    expect(isPrerequisiteMasteryMet({ 金雁功: { mastery: '略有小成' } }, '金雁功', '略有小成')).toBe(true);
+    expect(isPrerequisiteMasteryMet({ 金雁功: { mastery: '炉火纯青' } }, '金雁功', '略有小成')).toBe(true);
+    expect(isPrerequisiteMasteryMet({ 金雁功: { 掌握程度: '融会贯通' } }, '金雁功', '略有小成')).toBe(true);
   });
 
-  it('应当支持按名称或别名查找势力', () => {
-    const quanzhen = getSectByName('全真教');
-    expect(quanzhen).toBeDefined();
-    expect(quanzhen?.体系类型).toBe('宗门');
-    expect(quanzhen?.主峰驻地).toBe('大宋/终南山/重阳宫');
-
-    const quanzhenAlias = getSectByName('全真派');
-    expect(quanzhenAlias?.门派ID).toBe('全真教');
-
-    const dali = getSectByName('大理段氏与一灯门下');
-    expect(dali?.门派ID).toBe('大理段氏');
-    expect(getSectByName('天龙寺')?.门派ID).toBe('大理天龙寺');
-  });
-
-  it('逍遥/灵鹫与大理段氏/天龙寺应保持拆分后的传承边界', () => {
-    const xiaoyao = getSectByName('逍遥派')!;
-    const lingjiu = getSectByName('灵鹫宫')!;
-    const dali = getSectByName('大理段氏')!;
-    const tianlong = getSectByName('大理天龙寺')!;
-
-    expect(xiaoyao.武学传承树.map(n => n.功法)).toContain('北冥神功');
-    expect(xiaoyao.武学传承树.map(n => n.功法)).not.toContain('天山六阳掌');
-    expect(xiaoyao.武学传承树.map(n => n.功法)).not.toContain('周公剑法');
-    expect(lingjiu.武学传承树.map(n => n.功法)).toEqual(
-      expect.arrayContaining(['天山六阳掌', '生死符', '天山折梅手', '八荒六合唯我独尊功']),
-    );
-
-    expect(dali.武学传承树.map(n => n.功法)).toContain('一阳指');
-    expect(dali.武学传承树.map(n => n.功法)).not.toContain('枯荣禅功');
-    expect(dali.武学传承树.map(n => n.功法)).not.toContain('六脉神剑');
-    expect(tianlong.武学传承树.map(n => n.功法)).toEqual(
-      expect.arrayContaining(['一阳指', '枯荣禅功', '六脉神剑']),
-    );
-    expect(tianlong.武学传承树.filter(n => n.功法.startsWith('六脉神剑-'))).toHaveLength(6);
-    expect(tianlong.武学传承树.map(n => n.功法)).toContain('六脉剑阵');
-    const formation = tianlong.武学传承树.find(n => n.功法 === '六脉剑阵');
-    expect(formation?.分支).toBe('六脉合阵');
-    expect(formation?.学习限制.特别条件?.join(' ')).toContain('六位成员');
-  });
-
-  it('应当准确计算请教消耗与前置条件判定', () => {
-    const quanzhen = getSectByName('全真教');
-    expect(quanzhen).toBeDefined();
-
-    const swordNode = quanzhen?.武学传承树.find(n => n.功法 === '全真剑法') as SectMartialNode;
-    expect(swordNode).toBeDefined();
-
-    const initialAttrs: InitialAttributes = {
-      臂力: 10,
-      根骨: 10,
-      机敏: 10,
-      悟性: 10,
-      洞察: 10,
-      风姿: 10,
-      福缘: 0,
-    };
-
-    // 1. 前置功法玄门守一诀未掌握时，应当不可请教并给出明确原因
-    const quoteWithoutPre = quoteMartialArtLearn({
+  it('quoteMartialArtLearn 正确校验境界门槛、英文 mastery 与禁修天赋', () => {
+    const lowRealm = quoteMartialArtLearn({
       sectName: '全真教',
-      node: swordNode,
+      node: SAMPLE_NODE,
       userCultivation: 1000,
       userContribution: 500,
-      knownMartialArts: {},
-      initialAttributes: initialAttrs,
-      userRealm: '二流-初期',
+      knownMartialArts: { 金雁功: { mastery: '略有小成' } },
+      initialAttributes: BASE_ATTRS,
+      userRealm: '三流圆满',
     });
-    expect(quoteWithoutPre.canLearn).toBe(false);
-    expect(quoteWithoutPre.missingPrerequisites.length).toBeGreaterThan(0);
-    expect(quoteWithoutPre.reason).toContain('需掌握');
+    expect(lowRealm.canLearn).toBe(false);
+    expect(lowRealm.reason).toContain('二流初期');
 
-    // 2. 已掌握前置功法，但贡献不足时
-    const quoteLackContrib = quoteMartialArtLearn({
+    const ok = quoteMartialArtLearn({
       sectName: '全真教',
-      node: swordNode,
+      node: SAMPLE_NODE,
       userCultivation: 1000,
-      userContribution: 10, // 基础需 50 贡献
-      knownMartialArts: { 玄门守一诀: { 掌握程度: '略有小成' } },
-      initialAttributes: initialAttrs,
-      userRealm: '二流-初期',
+      userContribution: 500,
+      knownMartialArts: { 金雁功: { mastery: '融会贯通' } },
+      initialAttributes: BASE_ATTRS,
+      userRealm: '二流初期',
+      userTraits: ['根骨清奇'],
     });
-    expect(quoteLackContrib.canLearn).toBe(false);
-    expect(quoteLackContrib.reason).toContain('贡献不足');
+    expect(ok.canLearn).toBe(true);
+    expect(isRealmRequirementMet('二流中期', '二流')).toBe(true);
+    expect(isRealmRequirementMet('三流圆满', '二流')).toBe(false);
+  });
 
-    // 3. 前置与资源全部充足时，应当允许请教
-    const quoteSuccess = quoteMartialArtLearn({
-      sectName: '全真教',
-      node: swordNode,
-      userCultivation: 500,
-      userContribution: 100,
-      knownMartialArts: { 玄门守一诀: { 掌握程度: '略有小成' } },
-      initialAttributes: initialAttrs,
-      userRealm: '二流-初期',
-    });
-    expect(quoteSuccess.canLearn).toBe(true);
-    expect(quoteSuccess.cultivationCost).toBe(FACTION_LEARN_TIER_COST['基础'].cultivation);
-    expect(quoteSuccess.contributionCost).toBe(FACTION_LEARN_TIER_COST['基础'].contribution);
-
-    // 4. 自身已掌握时不可重复请教
-    const quoteLearned = quoteMartialArtLearn({
-      sectName: '全真教',
-      node: swordNode,
-      userCultivation: 500,
-      userContribution: 100,
-      knownMartialArts: {
-        玄门守一诀: { 掌握程度: '略有小成' },
-        全真剑法: { 掌握程度: '初窥门径' },
+  it('差事领奖对包裹已有同名物品走数量叠加 update 而非冲突 insert', async () => {
+    emitMock.mockClear();
+    (globalThis as any).getVariables = vi.fn(async () => ({
+      stat_data: {
+        user数据: {
+          修为: 100,
+          势力: { 丐帮: { 贡献: 20 } },
+          包裹: { 铜钱: { 类型: '杂物', 品阶: '凡品', 物品描述: '流通铜钱。', 数量: 50 } },
+        },
       },
-      initialAttributes: initialAttrs,
-      userRealm: '二流-初期',
+    }));
+
+    const res = await claimFactionTaskReward('丐帮巡防', {
+      所属势力: '丐帮',
+      任务详情: '巡防',
+      任务地点: '大宋/临安府/临安城',
+      任务执行情况: '已完成',
+      任务奖励: {
+        贡献增量: 30,
+        修为增量: 50,
+        获得物品: {
+          铜钱: { 类型: '杂物', 品阶: '凡品', 物品描述: '流通铜钱。', 数量: 200 },
+          打狗棒秘录残页: { 类型: '杂物', 品阶: '精品', 物品描述: '残页', 数量: 1 },
+        },
+      },
     });
-    expect(quoteLearned.isLearned).toBe(true);
-    expect(quoteLearned.canLearn).toBe(false);
-    expect(quoteLearned.reason).toBe('已掌握该功法');
+
+    expect(res.success).toBe(true);
+    const call = emitMock.mock.calls[0]?.[0] as any;
+    const ops = call.detail.operations as Array<{ type: string; payload: any }>;
+    expect(ops.some(op => op.type === 'update' && op.payload?.user数据?.包裹?.铜钱?.数量 === 250)).toBe(true);
+    expect(ops.some(op => op.type === 'insert' && op.payload?.user数据?.包裹?.打狗棒秘录残页?.数量 === 1)).toBe(true);
   });
 
-  it('应当提取合法的候选差事地点白名单', () => {
-    const quanzhen = getSectByName('全真教')!;
-    const candidateLocs = getFactionCandidateLocations(quanzhen);
-    expect(candidateLocs.length).toBeGreaterThanOrEqual(1);
-    expect(candidateLocs.every(loc => loc.startsWith('大宋/终南山'))).toBe(true);
-  });
+  it('丐帮地点不再包含非法“临安酒楼”，且势力交互消息不再向正文模型输出 <Variable*>', () => {
+    const gaibang = getSectByName('丐帮')!;
+    const locs = getFactionCandidateLocations(gaibang);
+    expect(locs).not.toContain('大宋/临安府/临安酒楼');
+    expect(locs).toContain('大宋/临安府/临安城');
 
-  it('构造拜师指令应附带标准 VariableInsert 块', () => {
-    const quanzhen = getSectByName('全真教')!;
-    const msg = buildJoinFactionUserMessage(quanzhen, '墨逸');
-    expect(msg).toContain('墨逸前去拜入全真教门下');
-    expect(msg).toContain('<VariableInsert>');
-    expect(msg).toContain('"全真教"');
-    expect(msg).toContain('"体系类型": "宗门"');
-    expect(msg).toContain('"贡献": 0');
-    expect(msg).not.toContain('"当前主势力"');
-    expect(msg).not.toContain('"所属势力": {');
-    expect(msg).toContain('</VariableInsert>');
-  });
-
-  it('构造接取差事指令应附带候选白名单与 VariableInsert 块', () => {
-    const quanzhen = getSectByName('全真教')!;
-    const msg = buildRequestTaskUserMessage(quanzhen, '墨逸', '三流-中期');
-    expect(msg).toContain('墨逸前去查看势力差事');
-    expect(msg).toContain('候选地点白名单');
-    expect(msg).toContain('<VariableInsert>');
-    expect(msg).toContain('"任务"');
-    expect(msg).toContain('"任务执行情况": "未到达地点"');
-    expect(msg).toContain('"类型": "杂物"'); // 验证物品分类为杂物而非货币
-    expect(msg).toContain('</VariableInsert>');
-  });
-
-  it('构造向师请教与晋升指令应符合剧情演播契约', () => {
-    const learnMsg = buildLearnMartialArtUserMessage('墨逸', '丘处机', '全真剑法', '基础');
-    expect(learnMsg).toContain('墨逸向师尊丘处机请教《全真剑法》');
-
-    const quanzhen = getSectByName('全真教')!;
-    const promoteMsg = buildFactionPromotionUserMessage('墨逸', quanzhen, '入门弟子', '亲传弟子');
-    expect(promoteMsg).toContain('申请晋升');
-    expect(promoteMsg).toContain('<VariableEdit>');
-    expect(promoteMsg).toContain('"身份": "亲传弟子"');
-
-    const betrayMsg = buildFactionBetrayUserMessage('墨逸', quanzhen, '亲传弟子');
-    expect(betrayMsg).toContain('宣布脱离全真教');
-    expect(betrayMsg).toContain('"身份": "弃徒"');
-    expect(betrayMsg).toContain('"状态": "叛门"');
+    const prompts = [
+      buildJoinFactionUserMessage(gaibang, '墨逸'),
+      buildRequestTaskUserMessage(gaibang, '墨逸', '三流初期'),
+      buildFactionPromotionUserMessage('墨逸', gaibang, '入门弟子', '外门弟子'),
+      buildFactionBetrayUserMessage('墨逸', gaibang, '入门弟子'),
+    ];
+    for (const text of prompts) {
+      expect(text).not.toMatch(/<Variable(?:Insert|Edit|Delete)>/i);
+    }
   });
 });

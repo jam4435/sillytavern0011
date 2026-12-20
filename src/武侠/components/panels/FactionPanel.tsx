@@ -19,7 +19,10 @@ import {
   buildFactionPromotionUserMessage,
   buildJoinFactionUserMessage,
   buildLearnMartialArtUserMessage,
+  getKnownMartialArtMastery,
   getSectByName,
+  isPrerequisiteMasteryMet,
+  isRealmRequirementMet,
   learnFactionMartialArt,
   quoteMartialArtLearn,
 } from '../../utils/factionManager';
@@ -176,6 +179,7 @@ export const FactionPanel: React.FC<FactionPanelProps> = ({
       knownMartialArts: stats.martialArts || {},
       initialAttributes: stats.initialAttributes,
       userRealm: stats.realm,
+      userTraits: stats.traits,
     });
   }, [inspectingNode, currentSectData, stats, currentFactionMembership]);
 
@@ -190,6 +194,7 @@ export const FactionPanel: React.FC<FactionPanelProps> = ({
       knownMartialArts: stats.martialArts || {},
       initialAttributes: stats.initialAttributes,
       userRealm: stats.realm,
+      userTraits: stats.traits,
     });
 
     if (!quote.canLearn) {
@@ -852,14 +857,29 @@ export const FactionPanel: React.FC<FactionPanelProps> = ({
                 ) : (
                   inspectingNode.前置节点.map(pre => {
                     const preName = pre.节点ID.split('::')[1] || pre.节点ID;
-                    const isMet = Boolean(stats.martialArts?.[preName]?.掌握程度);
+                    const isMet = isPrerequisiteMasteryMet(stats.martialArts || {}, preName, pre.最低掌握程度);
+                    const currentMastery = getKnownMartialArtMastery(stats.martialArts || {}, preName);
                     return (
                       <li key={pre.节点ID} className={`req-item ${isMet ? 'pass' : 'fail'}`}>
-                        {isMet ? '✓' : '✗'} 需掌握《{preName}》（{pre.最低掌握程度}）
+                        {isMet ? '✓' : '✗'} 需掌握《{preName}》（{pre.最低掌握程度}
+                        {currentMastery ? `，当前${currentMastery}` : ''}）
                       </li>
                     );
                   })
                 )}
+                {inspectingNode.学习限制?.最低境界 &&
+                  inspectingNode.学习限制.最低境界 !== '无' &&
+                  inspectingNode.学习限制.最低境界 !== '不限' &&
+                  inspectingNode.学习限制.最低境界 !== '不入流' && (
+                    <li
+                      className={`req-item ${
+                        isRealmRequirementMet(stats.realm, inspectingNode.学习限制.最低境界) ? 'pass' : 'fail'
+                      }`}
+                    >
+                      {isRealmRequirementMet(stats.realm, inspectingNode.学习限制.最低境界) ? '✓' : '✗'}{' '}
+                      境界要求 {inspectingNode.学习限制.最低境界}（当前 {stats.realm || '不入流'}）
+                    </li>
+                  )}
                 {Object.entries(inspectingNode.学习限制.属性门槛).map(([attr, req]) => {
                   const currentVal = stats.initialAttributes[attr as keyof InitialAttributes] ?? 0;
                   const isMet = currentVal >= (req as number);
