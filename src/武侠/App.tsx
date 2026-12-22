@@ -269,7 +269,6 @@ const App: React.FC = () => {
   const [displayedTurnSnapshot, setDisplayedTurnSnapshot] = useState<EditableTurnSnapshot | null>(null);
   const [mapDraftDestination, setMapDraftDestination] = useState<string | null>(null);
   const [assistantDisplayCommitKey, setAssistantDisplayCommitKey] = useState<string | null>(null);
-  const [streamingPreviewText, setStreamingPreviewText] = useState<string | null>(null);
   // 只在当前 iframe 内回顾本回合刚归档的亲历事件，不保存到 stat_data 或浏览器存储。
   const [recentlyCompletedEvents, setRecentlyCompletedEvents] = useState<{
     messageId: number;
@@ -359,7 +358,6 @@ const App: React.FC = () => {
     onVariableAiWriteTarget: markVariableApiWriteAsAi,
     onVariableTurnSettled: handleVariableTurnSettled,
     onAssistantDisplayCommit: handleAssistantDisplayCommit,
-    onStreamingPreview: setStreamingPreviewText,
   });
 
   const refreshRecentInputHistory = useCallback(() => {
@@ -2207,8 +2205,8 @@ const App: React.FC = () => {
             <section className="game-content-wrapper">
               <div className="story-stage">
                 <GameContent
-                  maintext={isLoading && streamingPreviewText ? streamingPreviewText : processedMaintext}
-                  options={isLoading && streamingPreviewText ? [] : currentOptions}
+                  maintext={processedMaintext}
+                  options={currentOptions}
                   onSelectOption={handlePlayerSend}
                   optionsDisabled={isLoading || historyMutationPending}
                   settings={displaySettings}

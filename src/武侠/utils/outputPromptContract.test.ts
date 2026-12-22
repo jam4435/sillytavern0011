@@ -229,8 +229,8 @@ describe('武侠输出提示词契约', () => {
         参与事件: values['stat_data.参与事件'],
         角色数据: {
           同场侠客: { 所在位置: '大宋/张家口/张家口镇/城门', 性格: '豪爽', 状态: '健康', 功法: { 长拳: { 掌握程度: '小成' } } },
-          黄蓉: { 所在位置: '大宋/张家口/张家口镇/大酒店', 性格: '机敏', 状态: '健康', 功法: { 兰花拂穴手: { 掌握程度: '精通' } } },
-          同区路人: { 所在位置: '大宋/张家口/张家口镇/客店', 身份: '茶客', 性格: '絮叨不应进简录', 状态: '健康', 功法: { 粗浅拳: { 掌握程度: '初窥门径' } } },
+          黄蓉: { 所在位置: '金国/中都/赵王府/后院', 性格: '机敏', 状态: '健康', 功法: { 兰花拂穴手: { 掌握程度: '精通' } } },
+          同区路人: { 所在位置: '大宋/张家口/张家口镇/客店', 身份: '茶客', 性格: '热心', 状态: '健康', 功法: { 粗浅拳: { 掌握程度: '初窥门径' } }, 初始属性: { 气血: 100 } },
           其他地区: { 所在位置: '金国/中都/中都城/街头', 状态: '健康' },
           $template: { 所在位置: '大宋/张家口/张家口镇/城门' },
         },
@@ -241,17 +241,17 @@ describe('武侠输出提示词契约', () => {
 
     expect(output.indexOf('<战斗判定规则>')).toBeLessThan(output.indexOf('<数值区>'));
     expect(output).toContain('# 世界历史（近期详细记录，只读）');
+    // 同活动区人物与参与事件关键人物均完整注入（不再按四级场景降级丢失功法/性格）
     expect(output).toContain('同场侠客');
     expect(output).toContain('长拳');
-    // B 级事件关键人物（黄蓉）保留核心性格但精简功法
     expect(output).toContain('黄蓉');
-    expect(output).toContain('机敏');
-    // C 级同活动区路人进入简录，不倾倒性格/功法
-    expect(output).toContain('<同活动区其余人物简录>');
+    expect(output).toContain('兰花拂穴手');
     expect(output).toContain('同区路人');
-    expect(output).not.toContain('絮叨不应进简录');
-    expect(output).not.toContain('粗浅拳');
-    // D 级其他地区人物与 $template 均排除
+    expect(output).toContain('热心');
+    expect(output).toContain('粗浅拳');
+    expect(output).not.toContain('初始属性');
+    expect(output).not.toContain('<同活动区其余人物简录>');
+    // 非同活动区且非参与事件人物与 $template/$meta 均排除
     expect(output).not.toContain('其他地区');
     expect(output).not.toContain('$template');
     expect(output).not.toContain('$meta');
