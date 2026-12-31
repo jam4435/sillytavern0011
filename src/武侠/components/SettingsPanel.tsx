@@ -327,8 +327,12 @@ const formatVariableConflictStatus = (changes: VariableLeafChange[]): string => 
 
 const copyTextToClipboard = async (text: string): Promise<void> => {
   if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // 在酒馆 srcdoc iframe 或非聚焦上下文中 Clipboard API 可能被拦截，降级到 execCommand
+    }
   }
 
   const textarea = document.createElement('textarea');
@@ -336,10 +340,15 @@ const copyTextToClipboard = async (text: string): Promise<void> => {
   textarea.setAttribute('readonly', 'true');
   textarea.style.position = 'fixed';
   textarea.style.left = '-9999px';
+  textarea.style.top = '0';
   document.body.appendChild(textarea);
+  textarea.focus();
   textarea.select();
-  document.execCommand('copy');
+  const copied = typeof document.execCommand === 'function' && document.execCommand('copy');
   textarea.remove();
+  if (!copied) {
+    throw new Error('浏览器禁止写入剪贴板');
+  }
 };
 
 const clampAutoAdvanceCount = (value: number): number => {
@@ -4695,7 +4704,9 @@ const SettingsPanel: React.FC<SettingsPanelProps> = ({
                             className="debug-copy-btn"
                             onClick={e => {
                               e.stopPropagation();
-                              navigator.clipboard.writeText(section.content);
+                              void copyTextToClipboard(section.content)
+                                .then(() => setDebugCopyMessage(`已复制「${section.title}」`))
+                                .catch(error => setDebugCopyMessage(`复制失败：${getErrorMessage(error)}`));
                             }}
                             title="复制内容"
                           >
