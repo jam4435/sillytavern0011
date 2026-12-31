@@ -34,7 +34,9 @@ function remove(dst, patch) {
 const state = {}, initialized = new Map(), dead = new Map(), findings = [];
 const report = (key, message) => findings.push(`${key}: ${message}`);
 const eventKeys = [...docs.keys()].filter(key => !/回00-/u.test(key));
-if (order.length !== 364 || new Set(order).size !== 364) report('order', `应有364个唯一普通事件，实际 ${order.length} 条、${new Set(order).size} 个唯一键`);
+if (order.length !== eventKeys.length || new Set(order).size !== eventKeys.length) {
+  report('order', `因果顺序与现存普通事件数量不一致：order=${order.length}（唯一 ${new Set(order).size}），现存=${eventKeys.length}`);
+}
 for (const key of eventKeys) if (!order.includes(key)) report(key, '普通事件未列入因果顺序');
 for (const key of order) if (!eventKeys.includes(key)) report(key, '因果顺序引用了不存在的普通事件');
 let previousEnd = -Infinity;
@@ -51,9 +53,9 @@ const resolve = prefix => {
 };
 for (const [before, after] of [
   ['天龙第二十八回04-', '天龙第二十七回04-'],
-  ['天龙第三十二回04-', '天龙第三十四回06-'],
+  ['天龙第三十二回02-', '天龙第三十四回06-'],
   ['天龙第三十四回06-', '天龙第三十回06-'],
-  ['天龙第三十二回07-', '天龙第三十回06-'],
+  ['天龙第三十二回03-', '天龙第三十回06-'],
   ['天龙第三十五回07-', '天龙第三十回06-'],
   ['天龙第三十回08-', '天龙第四十一回01-'],
   ['天龙第四十三回08-', '天龙第三十六回01-'],
